@@ -20,7 +20,8 @@
 //!
 //! * **Native: Linux, Android, FreeBSD 13+, NetBSD 10+, illumos** (without
 //!   the `force-shim` feature): every function is a plain passthrough to
-//!   libc (`eventfd`, `read`, `write`, `close`). The returned descriptor *is*
+//!   libc (`eventfd`, `read`, `write`, `close`; `eventfd_write_buf` passes
+//!   8 bytes of a longer buffer). The returned descriptor *is*
 //!   the kernel eventfd, so raw `read(2)`, `write(2)`, `close(2)` and
 //!   `dup(2)` work too.
 //! * **macOS, iOS, OpenBSD, DragonFly** (and native targets with
@@ -123,6 +124,11 @@ pub unsafe fn eventfd_read_buf(fd: c_int, buf: *mut c_void, count: usize) -> isi
 /// Returns `8`, or `-1` with `errno`: `EINVAL` if `count < 8` or the value is
 /// `u64::MAX`, `EAGAIN` if non-blocking and the counter would overflow,
 /// `EBADF` for an unknown descriptor.
+///
+/// A `count` above 8 is accepted on every platform and kernel: only the first
+/// 8 bytes are written. (A raw `write(2)` on a native descriptor follows the
+/// running kernel instead: Linux 6.9 and later return `EINVAL` unless the
+/// count is 8.)
 ///
 /// # Safety
 ///
@@ -545,8 +551,12 @@ mod imp {
     }
 
     pub(super) unsafe fn eventfd_write_buf(fd: c_int, buf: *const c_void, count: usize) -> isize {
-        // SAFETY: the caller guarantees `buf` is readable for `count` bytes.
-        unsafe { libc::write(fd, buf, count) }
+        // The contract is "at least 8 bytes, the first 8 are used". Linux 6.9 and later reject any
+        // count other than 8 (EINVAL); earlier kernels and the other native systems take a longer
+        // buffer. Writing 8 gives the same result on all of them. A count below 8 goes through as it
+        // is and fails in the kernel with EINVAL.
+        // SAFETY: the caller guarantees `buf` is readable for `count` bytes, and `count.min(8) <= count`.
+        unsafe { libc::write(fd, buf, count.min(8)) }
     }
     /// A `GkEventFd` view of the raw eventfd `fd`, never closed.
     fn view(fd: c_int) -> std::io::Result<std::mem::ManuallyDrop<crate::GkEventFd>> {

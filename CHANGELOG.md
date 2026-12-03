@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `eventfd_write_buf` / `gk_eventfd_write_buf` with a buffer longer than 8
+  bytes failed with `EINVAL` on Linux 6.9 and later (the kernel now wants
+  exactly 8 bytes); they write the first 8 bytes again, as documented and as
+  on every other platform.
+
 ## [0.3.3] - 2026-11-26
 
 ### Added

@@ -146,7 +146,8 @@ native platforms**. Don't use them in portable code.
 `eventfd_dup2(old, new)` and (unix) `eventfd_dup3(old, new, flags)`, which
 behave like `dup(2)`/`dup2(2)`/`dup3(2)` (new descriptor, same counter;
 `dup`/`dup2` clear close-on-exec). On native platforms they pass
-straight through to libc. On shims the returned `int` is a crate-managed
+straight through to libc (`eventfd_write_buf` passes 8 bytes of a longer
+buffer). On shims the returned `int` is a crate-managed
 descriptor (on Windows a synthetic number, not a SOCKET). Use them only when
 porting C-shaped code; prefer `GkEventFd` otherwise.
 
@@ -463,6 +464,9 @@ link `target/release/libadaptif_gatotkaca_eventfd.a`
   sharing, and passing the fd to other processes (section 6's calls are thin
   wrappers over fd inheritance and `SCM_RIGHTS`).
 - FreeBSD 12 and NetBSD 9 lack `eventfd`; the crate does not support them.
+- Raw `write(2)` on the descriptor follows the running kernel: Linux 6.9 and
+  later want exactly 8 bytes (`EINVAL` otherwise). The crate's own calls
+  accept 8 or more everywhere.
 
 **macOS / iOS / OpenBSD / DragonFly (pipe shim)**
 - Poll the fd with `kqueue` (`EVFILT_READ`), `poll`, `select` or mio.
