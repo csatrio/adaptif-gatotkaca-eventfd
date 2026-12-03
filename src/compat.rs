@@ -121,14 +121,14 @@ pub unsafe fn eventfd_read_buf(fd: c_int, buf: *mut c_void, count: usize) -> isi
 /// `write(2)` with eventfd semantics: adds the native-endian `u64` in the
 /// first 8 bytes of `buf` to the counter (see [`eventfd_write`]).
 ///
-/// Returns `8`, or `-1` with `errno`: `EINVAL` if `count < 8` or the value is
-/// `u64::MAX`, `EAGAIN` if non-blocking and the counter would overflow,
-/// `EBADF` for an unknown descriptor.
-///
 /// A `count` above 8 is accepted on every platform and kernel: only the first
 /// 8 bytes are written. (A raw `write(2)` on a native descriptor follows the
 /// running kernel instead: Linux 6.9 and later return `EINVAL` unless the
 /// count is 8.)
+///
+/// Returns `8`, or `-1` with `errno`: `EINVAL` if `count < 8` or the value is
+/// `u64::MAX`, `EAGAIN` if non-blocking and the counter would overflow,
+/// `EBADF` for an unknown descriptor.
 ///
 /// # Safety
 ///
