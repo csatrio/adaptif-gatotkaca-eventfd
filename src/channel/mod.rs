@@ -362,6 +362,15 @@ impl End {
             return Ok(());
         }
         if self.peer_closed() {
+            // The peer may have published and then closed between `ready()` above and this load.
+            // What it published before closing must still be delivered. `close` stores the flag
+            // (Release) after everything that end published, and this load is Acquire, so a
+            // `ready()` that runs now sees all of it.
+            if ready() {
+                mine.waiting.store(0, Ordering::Relaxed);
+                self.armed[lane] = false;
+                return Ok(());
+            }
             return Err(broken());
         }
         if nonblocking {
@@ -965,5 +974,113 @@ mod mio_impls {
         fn deregister(&mut self, r: &Registry) -> io::Result<()> {
             self.end.bell_mut().deregister(r)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::io::Write as _;
+
+    /// Prints `--OK-- <test>` when the test reached `pass()`, `--KO-- <test>`
+    /// otherwise (a panic, an early return or a forgotten `pass()`).
+    struct Case {
+        name: String,
+        passed: bool,
+    }
+
+    impl Case {
+        fn start() -> Self {
+            Self { name: std::thread::current().name().unwrap_or("unnamed").to_owned(), passed: false }
+        }
+
+        fn pass(mut self) {
+            self.passed = true;
+        }
+    }
+
+    impl Drop for Case {
+        fn drop(&mut self) {
+            let mark = if self.passed { "--OK--" } else { "--KO--" };
+            let _ = std::io::stderr().write_all(format!("{mark} {}\n", self.name).as_bytes());
+        }
+    }
+
+    // In non-blocking mode `End::wait` calls `ready` first exactly once,
+    // after setting the waiting flag and before reading the closed flag:
+    // the closures below carry out the peer's steps at that point.
+
+    #[test]
+    fn wait_delivers_what_the_peer_published_before_closing() {
+        let case = Case::start();
+        let (tx, mut rx) = GkChannel::new().unwrap();
+        let (lane, head) = (*rx.end.lane(MSG), rx.msg_head);
+        let cell = RefCell::new(Some(tx));
+        let ready = || {
+            let r = !matches!(lane.peek(head), Ok(None));
+            if let Some(mut tx) = cell.borrow_mut().take() {
+                tx.send(b"last").unwrap();
+            }
+            r
+        };
+        let waited = rx.end.wait(MSG, true, ready, || false);
+        assert!(waited.is_ok(), "wait after the sender published and closed: {waited:?}");
+        let mut buf = [0u8; 16];
+        assert_eq!(rx.recv(&mut buf).unwrap(), 4);
+        assert_eq!(&buf[..4], b"last");
+        assert_eq!(rx.recv(&mut buf).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        case.pass();
+    }
+
+    #[test]
+    fn wait_reports_a_closed_peer_with_nothing_queued() {
+        let case = Case::start();
+        let (tx, mut rx) = GkChannel::new().unwrap();
+        let (lane, head) = (*rx.end.lane(MSG), rx.msg_head);
+        let cell = RefCell::new(Some(tx));
+        let ready = || {
+            let r = !matches!(lane.peek(head), Ok(None));
+            drop(cell.borrow_mut().take());
+            r
+        };
+        let err = rx.end.wait(MSG, true, ready, || false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        case.pass();
+    }
+
+    #[test]
+    fn wait_covers_the_bulk_lane() {
+        let case = Case::start();
+        let (tx, mut rx) = GkChannel::new().unwrap();
+        let (lane, head) = (*rx.end.lane(BULK), rx.bulk_head);
+        let cell = RefCell::new(Some(tx));
+        let ready = || {
+            let r = !matches!(lane.peek(head), Ok(None));
+            if let Some(mut tx) = cell.borrow_mut().take() {
+                tx.send_bulk(b"last").unwrap();
+            }
+            r
+        };
+        let waited = rx.end.wait(BULK, true, ready, || false);
+        assert!(waited.is_ok(), "wait after the sender published a transfer and closed: {waited:?}");
+        let mut out = Vec::new();
+        rx.recv_bulk_vec(&mut out, 64).unwrap();
+        assert_eq!(out, b"last");
+        case.pass();
+    }
+
+    #[test]
+    fn a_sender_waiting_for_room_still_fails_when_the_receiver_closed() {
+        let case = Case::start();
+        let opts = ChannelOptions { capacity: 64, max_message: 24, ..ChannelOptions::default() };
+        let (mut tx, rx) = GkChannel::with_options(opts).unwrap();
+        tx.send(&[0; 24]).unwrap();
+        tx.send(&[0; 24]).unwrap();
+        tx.set_nonblocking(true);
+        drop(rx);
+        let err = tx.send(&[0; 24]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        case.pass();
     }
 }

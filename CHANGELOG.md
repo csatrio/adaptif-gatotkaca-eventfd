@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bytes failed with `EINVAL` on Linux 6.9 and later (the kernel now wants
   exactly 8 bytes); they write the first 8 bytes again, as documented and as
   on every other platform.
+- A blocking or non-blocking receive could fail with `BrokenPipe` while the
+  sender's last message (or bulk chunk) was still queued, if the sender sent
+  it and was dropped at the instant the receiver began to wait. The receiver
+  now always drains what was sent before the sender closed.
 
 ## [0.3.3] - 2026-11-26
 
