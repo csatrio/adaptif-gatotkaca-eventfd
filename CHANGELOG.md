@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sender's last message (or bulk chunk) was still queued, if the sender sent
   it and was dropped at the instant the receiver began to wait. The receiver
   now always drains what was sent before the sender closed.
+- `GkReceiver::recv_bulk_vec` in non-blocking mode discarded a transfer whose
+  remaining chunks were not in the ring yet and returned `WouldBlock`; it now
+  waits for the rest of a transfer that has started (`WouldBlock` only before
+  the first chunk).
+- The sender abandoning a transfer the reader had already dropped was
+  reported as `ConnectionAborted` for the next transfer.
 
 ## [0.3.3] - 2026-11-26
 

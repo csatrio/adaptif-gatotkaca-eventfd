@@ -342,6 +342,14 @@ impl GkReceiver {
     /// Receives the next transfer into `out` (replacing its contents) and
     /// returns its id. Fails with [`io::ErrorKind::InvalidInput`] if it is
     /// longer than `limit` bytes (the transfer is then discarded).
+    ///
+    /// In non-blocking mode this fails with [`io::ErrorKind::WouldBlock`]
+    /// only while no transfer has started. Once the first chunk is there it
+    /// waits for the rest, as [`GkSender::send_bulk`] does when sending, so a
+    /// transfer is never dropped half-read; an event loop that must stay
+    /// responsive during a long transfer uses
+    /// [`bulk_reader`](Self::bulk_reader) and [`BulkReader::pause`]. On an
+    /// error the contents of `out` are unspecified.
     pub fn recv_bulk_vec(&mut self, out: &mut Vec<u8>, limit: usize) -> io::Result<u64> {
         self.recv_bulk_vec_kind(out, limit).map(|(_, id)| id)
     }
@@ -349,6 +357,7 @@ impl GkReceiver {
     /// Like [`recv_bulk_vec`](Self::recv_bulk_vec), also returning the
     /// transfer's kind: `(kind, id)`.
     pub fn recv_bulk_vec_kind(&mut self, out: &mut Vec<u8>, limit: usize) -> io::Result<(u16, u64)> {
+        // R1: may fail with WouldBlock: no transfer has started, nothing is lost.
         let (id, total) = self.bulk_begin()?;
         let kind = self.bulk_info().map_or(KIND_UNSPECIFIED, |i| i.3);
         out.clear();
@@ -359,6 +368,10 @@ impl GkReceiver {
             }
             out.reserve_exact(total as usize);
         }
+        // R2: the transfer has started. Its remaining chunks are read in blocking mode whatever the
+        // end's mode (as `send_bulk` writes them): giving up on `WouldBlock` here would discard the
+        // transfer half-read. A sender that dies is still noticed (`BrokenPipe`).
+        let nonblocking = std::mem::replace(&mut self.end.nonblocking, false);
         let r = (|| {
             while let Some(len) = self.bulk_chunk(|data| {
                 out.extend_from_slice(data);
@@ -371,6 +384,7 @@ impl GkReceiver {
             }
             Ok((kind, id))
         })();
+        self.end.nonblocking = nonblocking;
         self.bulk_end();
         r
     }
@@ -402,8 +416,17 @@ impl GkReceiver {
                 return Err(invalid("a bulk transfer is being read"));
             }
             if rx.skipping && !rx.done {
-                // Discard the rest of the abandoned transfer.
-                while self.bulk_chunk(|_| ())?.is_some() {}
+                // Discard the rest of the abandoned transfer. If the sender abandoned it as well,
+                // its ABORT record ends the discard: the reader had given this transfer up already,
+                // so that is not an error of the transfer asked for now.
+                loop {
+                    match self.bulk_chunk(|_| ()) {
+                        Ok(Some(())) => {}
+                        Ok(None) => break,
+                        Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => break,
+                        Err(e) => return Err(e),
+                    }
+                }
             }
             self.bulk.cur = None;
         }

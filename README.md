@@ -472,7 +472,9 @@ fn worker() -> std::io::Result<()> {
   pages, as for [`GkSharedMemory`](#shared-memory-gksharedmemory).
 - **Blocking / non-blocking:** `set_nonblocking(true)` makes calls fail with
   `WouldBlock`; bulk writes may then be partial, like any `io::Write`.
-  `send_bulk` always blocks until the data is in the ring.
+  `send_bulk` always blocks until the data is in the ring; likewise
+  `recv_bulk_vec` fails with `WouldBlock` only before a transfer starts, then
+  it waits for the rest.
 - **Event loops:** a `GkReceiver` is readable (`AsFd`/`AsSocket`, mio,
   tokio's `AsyncFd` on unix) while a lane may hold data it has not seen, and
   only a call that returns `WouldBlock` clears that (see

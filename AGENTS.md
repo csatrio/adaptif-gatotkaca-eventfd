@@ -311,7 +311,8 @@ link `target/release/libadaptif_gatotkaca_eventfd.a`
     `rx.next_len()` peeks), `rx.recv_vec`, `rx.recv_with(|msg| ..)`.
   - bulk (any size): `tx.send_bulk(&data)? -> id` (blocks until queued),
     `tx.bulk_writer(Some(len) | None)?` (`io::Write`, `finish()`),
-    `rx.recv_bulk_vec(&mut vec, limit)? -> id`, `rx.bulk_reader()?`
+    `rx.recv_bulk_vec(&mut vec, limit)? -> id` (non-blocking: `WouldBlock` only
+    before a transfer starts, then it waits for the rest), `rx.bulk_reader()?`
     (`io::Read`, `id()`, `len()`, `for_each_chunk`). Link lanes by sending
     the transfer id as a message.
   - kinds: every message and transfer has a `u16` kind chosen by the
