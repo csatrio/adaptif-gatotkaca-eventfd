@@ -420,6 +420,10 @@ pub unsafe extern "C" fn gk_process_for_child(env_value: *mut c_char, len: usize
 
 /// `int gk_process_expect_pid(gk_process *process, unsigned long pid);`
 ///
+/// Windows: only accept the child with this process id. unix: also lets a
+/// pending connection notice that the child has exited before connecting
+/// (`EPIPE`). Returns 0.
+///
 /// # Safety
 /// `process` must be a live handle from this API.
 #[unsafe(no_mangle)]

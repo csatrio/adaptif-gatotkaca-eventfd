@@ -216,6 +216,8 @@ link `target/release/libadaptif_gatotkaca_eventfd.a`
   (`$TMPDIR/gkefd-<name>.sock`); Windows: named pipe `\\.\pipe\gkefd-<name>`
   with the peer's pid recorded. `recv` is safe (no `unsafe import`). On
   Windows keep the sending `GkProcess` alive until the peer has received.
+  unix: a `spawn` whose child exits before connecting fails with
+  `BrokenPipe` (C: `EPIPE`, after `gk_process_expect_pid`).
 - After sharing, both processes use one counter: writes, blocking reads,
   readiness and `set_nonblocking` work across them. Data written before
   `efd.write()` is visible to the process whose `efd.read()` sees that write,
@@ -238,7 +240,9 @@ link `target/release/libadaptif_gatotkaca_eventfd.a`
   `gk_process_recv(p)` -> fd, `gk_process_free`. To spawn:
   `gk_process_for_child(buf, len)` gives the value for the child's
   `GK_EVENTFD_PARENT` (`GK_EVENTFD_PARENT_ENV`); spawn it yourself, then
-  optionally `gk_process_expect_pid(p, pid)` and `gk_process_send`. See
+  optionally `gk_process_expect_pid(p, pid)` (unix: a child that exits
+  before connecting then fails the call with `EPIPE`) and
+  `gk_process_send`. See
   `examples/c/process.c`.
 - **Byte messages (0.3.1):** `peer.send_bytes(&[u8])` /
   `peer.recv_bytes(&mut Vec<u8>) -> len` on the same `GkProcess`, 0 to

@@ -381,8 +381,10 @@ gk_process *gk_process_from_parent(void);
 gk_process *gk_process_for_child(char *env_value, size_t len);
 
 /*
- * Windows: only accept the child with this process id (no-op on unix,
- * where the private socket path protects the connection). Returns 0.
+ * Windows: only accept the child with this process id (on unix the
+ * private socket path protects the connection). unix: also lets a pending
+ * connection notice that the child has exited before connecting (EPIPE).
+ * Returns 0.
  */
 int gk_process_expect_pid(gk_process *process, unsigned long pid);
 

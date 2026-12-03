@@ -23,6 +23,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the first chunk).
 - The sender abandoning a transfer the reader had already dropped was
   reported as `ConnectionAborted` for the next transfer.
+- unix: a `GkProcess::spawn` whose child exited without calling
+  `from_parent` made the parent's first `send`/`recv` wait forever. It now
+  fails with `BrokenPipe` within about 100 ms of the child's exit (C:
+  `EPIPE`, once `gk_process_expect_pid` has been called); a child that
+  connected before it exited is still served.
+- unix: two `GkListener::bind` calls racing with the drop of a listener
+  under the same name could both succeed. A bind now checks that the lock it
+  holds is on the lock file the path names.
+- unix: `GkListener::bind` deleted whatever was at the socket path. It now
+  replaces only a stale socket; any other file (or a symlink) is left alone
+  and the bind fails with `AlreadyExists`.
 
 ## [0.3.3] - 2026-11-26
 
