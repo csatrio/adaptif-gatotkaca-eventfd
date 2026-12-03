@@ -833,9 +833,11 @@ mod imp {
             let err = listener.accept_child(Some(pid)).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
             assert!(start.elapsed() < std::time::Duration::from_secs(2), "took {:?}", start.elapsed());
-            // A connection made before the check is served (A3).
+            // A connection queued before the call is served although the
+            // child has exited (the first poll sees it; A3 serves one that
+            // arrives during the last poll, a window no test can hit).
             let _client = UnixStream::connect(path_for(&name)).unwrap();
-            assert!(listener.accept_child(Some(pid)).is_ok());
+            listener.accept_child(Some(pid)).unwrap();
             assert!(child.wait().unwrap().success());
             case.pass();
         }

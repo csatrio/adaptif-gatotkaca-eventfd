@@ -397,12 +397,15 @@ fn listener_current_user_only() {
 }
 
 /// Prints `--OK-- <test>` when the test reached `pass()`, `--KO-- <test>`
-/// otherwise (a panic, an early return or a forgotten `pass()`).
+/// otherwise (a panic, an early return or a forgotten `pass()`). unix only:
+/// the tests that use it are.
+#[cfg(unix)]
 struct Case {
     name: String,
     passed: bool,
 }
 
+#[cfg(unix)]
 impl Case {
     fn start() -> Self {
         Self { name: thread::current().name().unwrap_or("unnamed").to_owned(), passed: false }
@@ -413,6 +416,7 @@ impl Case {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Case {
     fn drop(&mut self) {
         let mark = if self.passed { "--OK--" } else { "--KO--" };
