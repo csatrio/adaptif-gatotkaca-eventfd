@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-04
+
 ### Fixed
 
 - `eventfd_write_buf` / `gk_eventfd_write_buf` with a buffer longer than 8
@@ -326,7 +328,8 @@ First release.
 - `force-shim` feature: use the unix shim on native platforms, for testing
   the shim against the kernel eventfd.
 
-[Unreleased]: https://github.com/csatrio/adaptif-gatotkaca-eventfd/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/csatrio/adaptif-gatotkaca-eventfd/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/csatrio/adaptif-gatotkaca-eventfd/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/csatrio/adaptif-gatotkaca-eventfd/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/csatrio/adaptif-gatotkaca-eventfd/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/csatrio/adaptif-gatotkaca-eventfd/compare/v0.3.0...v0.3.1
