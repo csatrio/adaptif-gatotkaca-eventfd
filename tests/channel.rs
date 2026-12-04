@@ -222,6 +222,50 @@ fn stress_two_threads() {
     assert_eq!(kind(rx.recv(&mut buf)), ErrorKind::BrokenPipe);
 }
 
+/// No lost wake-up: ping-pong between blocking ends where, every 16th round,
+/// the initiator pauses before it sends, so the other side has gone to sleep
+/// in `poll`. A lost wake-up is only recovered by the 250 ms liveness timeout,
+/// so every round trip must stay well under that.
+#[test]
+fn sleeping_ends_are_always_woken() {
+    let case = Case::start();
+    const ROUNDS: u64 = 20_000;
+    let opts = || ChannelOptions { capacity: 1 << 16, max_message: 64, ..Default::default() };
+    let (mut to_b, mut from_a) = GkChannel::with_options(opts()).unwrap();
+    let (mut to_a, mut from_b) = GkChannel::with_options(opts()).unwrap();
+    let (done, result) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let b = thread::spawn(move || {
+            let mut buf = [0u8; 8];
+            for _ in 0..ROUNDS {
+                from_a.recv(&mut buf).unwrap();
+                to_a.send(&buf).unwrap();
+            }
+        });
+        let mut buf = [0u8; 8];
+        let mut longest = (Duration::ZERO, 0);
+        for i in 0..ROUNDS {
+            if i % 16 == 0 {
+                thread::sleep(Duration::from_micros(100));
+            }
+            let start = Instant::now();
+            to_b.send(&i.to_le_bytes()).unwrap();
+            assert_eq!(from_b.recv(&mut buf).unwrap(), 8, "round {i}");
+            assert_eq!(u64::from_le_bytes(buf), i, "round {i}");
+            let rtt = start.elapsed();
+            if rtt > longest.0 {
+                longest = (rtt, i);
+            }
+        }
+        b.join().unwrap();
+        let _ = done.send(longest);
+    });
+    let (longest, round) =
+        result.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|e| panic!("{ROUNDS} round trips not done within 60 s ({e})"));
+    assert!(longest < Duration::from_millis(200), "round trip {round} took {longest:?}: a wake-up was lost");
+    case.pass();
+}
+
 #[cfg(feature = "mio")]
 #[test]
 fn mio_receiver_events() {
