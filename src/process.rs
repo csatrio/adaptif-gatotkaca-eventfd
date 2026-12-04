@@ -173,6 +173,11 @@ pub enum ListenerAccess {
 /// being reaped (your own child: ask before you `wait` for it) or hold a
 /// handle to it (Windows).
 ///
+/// A pid is looked up in the PID namespace of the calling process (Linux):
+/// a pid recorded by a process in another namespace names a different
+/// process here, or none. Channel ends record their namespace next to their
+/// pid and skip the check when it differs.
+///
 /// ```
 /// use adaptif_gatotkaca_eventfd::process_alive;
 ///
@@ -192,7 +197,9 @@ impl GkListener {
     /// On unix the listener holds a lock on `<path>.lock` while it lives, so
     /// a socket file left by a dead listener is replaced, and a live listener
     /// under the same name makes this fail with
-    /// [`io::ErrorKind::AddrInUse`]. Both files are removed on drop.
+    /// [`io::ErrorKind::AddrInUse`]. Both files are removed on drop. A file
+    /// at the socket path that is not a socket is left alone and makes this
+    /// fail with [`io::ErrorKind::AlreadyExists`].
     ///
     /// Who may connect is left to the OS defaults; see
     /// [`bind_with`](Self::bind_with) to restrict it.
@@ -240,6 +247,11 @@ impl GkProcess {
     /// in [`PARENT_ENV`]). The connection is completed the first time this
     /// side sends or receives, which waits for the child to call
     /// `from_parent`. On Windows only that child (by pid) is accepted.
+    ///
+    /// If the child exits before it has called `from_parent`, the call that
+    /// was waiting for it fails with [`io::ErrorKind::BrokenPipe`] (unix:
+    /// checked every 100 ms; a child that connected before it exited is
+    /// still served). On Windows that call keeps waiting.
     pub fn spawn(cmd: &mut Command) -> io::Result<(Child, Self)> {
         let (mut process, name) = Self::for_child()?;
         let child = cmd.env(PARENT_ENV, name).spawn()?;
@@ -254,8 +266,9 @@ impl GkProcess {
         Ok((Self::new(process), name))
     }
 
-    /// Only accept the child with this process id (Windows; no-op on unix,
-    /// where the private socket path is the protection).
+    /// Only accept the child with this process id (Windows; on unix, where
+    /// the private socket path is the protection, it lets a pending
+    /// connection notice that the child has exited before connecting).
     pub(crate) fn expect_pid(&mut self, pid: u32) {
         self.inner.expect_pid(pid);
     }
@@ -511,7 +524,10 @@ mod imp {
     use super::{ListenerAccess, unique_name};
     use std::io;
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+
+    /// How often a pending `spawn` connection checks that the child is still there, in milliseconds.
+    const CHILD_POLL_MS: libc::c_int = 100;
 
     fn path_for(name: &str) -> PathBuf {
         if name.contains('/') { PathBuf::from(name) } else { std::env::temp_dir().join(format!("gkefd-{name}.sock")) }
@@ -529,17 +545,21 @@ mod imp {
         only_uid: Option<libc::uid_t>,
     }
 
-    /// Takes the lock that marks `path` as owned by a live listener. The
-    /// kernel drops it when the process exits, so a socket file left by a
-    /// dead listener is recognised without connecting to it (a probe
-    /// connection would land in a live listener's accept queue).
-    fn lock(lock_path: &PathBuf) -> io::Result<std::fs::File> {
+    /// Opens (creating it if needed) the lock file of a listener.
+    fn open_lock(lock_path: &Path) -> io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(lock_path)?;
+        std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(lock_path)
+    }
+
+    /// Locks `file` and checks that `lock_path` still names it. `Ok(false)`:
+    /// the file was unlinked (by the listener that dropped it) or replaced
+    /// before we locked it, so this lock guards nothing; open the path again.
+    fn take_lock(file: &std::fs::File, lock_path: &Path) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
         // flock locks belong to the open file, so a second bind in the same
         // process is refused too (fcntl record locks would allow it).
         // SAFETY: plain flock on our open file.
-        if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_EX | libc::LOCK_NB) } == -1 {
+        if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(file), libc::LOCK_EX | libc::LOCK_NB) } == -1 {
             let err = io::Error::last_os_error();
             return Err(if err.kind() == io::ErrorKind::WouldBlock {
                 io::Error::new(io::ErrorKind::AddrInUse, "another listener is bound to this name")
@@ -547,7 +567,30 @@ mod imp {
                 err
             });
         }
-        Ok(file)
+        let ours = file.metadata()?;
+        match std::fs::metadata(lock_path) {
+            Ok(now) => Ok((now.dev(), now.ino()) == (ours.dev(), ours.ino())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Takes the lock that marks `path` as owned by a live listener. The
+    /// kernel drops it when the process exits, so a socket file left by a
+    /// dead listener is recognised without connecting to it (a probe
+    /// connection would land in a live listener's accept queue). The lock
+    /// counts only on the file the path names now: a listener unlinks its
+    /// lock file on drop while still holding the lock, so a file locked
+    /// after that is stale, and the path is opened again.
+    fn lock(lock_path: &Path) -> io::Result<std::fs::File> {
+        for _ in 0..16 {
+            let file = open_lock(lock_path)?;
+            if take_lock(&file, lock_path)? {
+                return Ok(file);
+            }
+            // Dropping `file` releases the lock on the stale file.
+        }
+        Err(io::Error::new(io::ErrorKind::AddrInUse, "the listener's lock file keeps changing"))
     }
 
     impl Listener {
@@ -557,9 +600,14 @@ mod imp {
             lock_path.push(".lock");
             let lock_path = PathBuf::from(lock_path);
             let lock = lock(&lock_path)?;
-            // We own the name: any socket file left there is stale.
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
+            // We own the name: a socket file left there is stale. Anything else is not ours to remove.
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()) => match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                },
+                Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "the listener's path exists and is not a socket")),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
@@ -587,6 +635,42 @@ mod imp {
                 return Ok(Process::ready(stream));
             }
         }
+
+        /// Waits up to `timeout_ms` for a connection to accept. `EINTR` counts
+        /// as "not yet".
+        fn readable(&self, timeout_ms: libc::c_int) -> io::Result<bool> {
+            let mut pfd = libc::pollfd { fd: std::os::fd::AsRawFd::as_raw_fd(&self.sock), events: libc::POLLIN, revents: 0 };
+            // SAFETY: `pfd` is one live pollfd for the duration of the call.
+            let n = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if n > 0 {
+                Ok(true)
+            } else if n == 0 {
+                Ok(false)
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted { Ok(false) } else { Err(err) }
+            }
+        }
+
+        /// Accepts the connection of a `spawn`ed child. With its pid known,
+        /// gives up with `BrokenPipe` once the child has exited without
+        /// connecting (checked every `CHILD_POLL_MS`).
+        fn accept_child(&self, child: Option<u32>) -> io::Result<Process> {
+            let Some(pid) = child else { return self.accept() };
+            loop {
+                if self.readable(CHILD_POLL_MS)? {
+                    return self.accept();
+                }
+                if !crate::sys::process_alive(pid) {
+                    // It may have connected just before it exited: that
+                    // connection is queued and must be served.
+                    if self.readable(0)? {
+                        return self.accept();
+                    }
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the spawned child exited before connecting"));
+                }
+            }
+        }
     }
 
     impl Drop for Listener {
@@ -605,7 +689,11 @@ mod imp {
             pid: Option<u32>,
         },
         /// `spawn`ed: waiting for the child to connect.
-        Pending(Listener),
+        Pending {
+            listener: Listener,
+            /// The child's pid, once known (`expect_pid`): lets the wait end when the child has exited.
+            child: Option<u32>,
+        },
     }
 
     impl Process {
@@ -621,20 +709,24 @@ mod imp {
         pub(super) fn for_child() -> io::Result<(Self, String)> {
             let listener = Listener::bind(&unique_name(), ListenerAccess::Default)?;
             let name = listener.path.to_string_lossy().into_owned();
-            Ok((Self::Pending(listener), name))
+            Ok((Self::Pending { listener, child: None }, name))
         }
 
-        pub(super) fn expect_pid(&mut self, _pid: u32) {}
+        pub(super) fn expect_pid(&mut self, pid: u32) {
+            if let Self::Pending { child, .. } = self {
+                *child = Some(pid);
+            }
+        }
 
         pub(super) fn stream(&mut self) -> io::Result<&UnixStream> {
-            if let Self::Pending(listener) = self {
-                let ready = listener.accept()?;
+            if let Self::Pending { listener, child } = self {
+                let ready = listener.accept_child(*child)?;
                 // Dropping the listener removes the socket file.
                 *self = ready;
             }
             match self {
                 Self::Ready { stream, .. } => Ok(stream),
-                Self::Pending(_) => unreachable!(),
+                Self::Pending { .. } => unreachable!(),
             }
         }
 
@@ -657,7 +749,7 @@ mod imp {
         pub(super) fn peer_pid(&self) -> Option<u32> {
             match self {
                 Self::Ready { pid, .. } => *pid,
-                Self::Pending(_) => None,
+                Self::Pending { .. } => None,
             }
         }
 
@@ -665,16 +757,100 @@ mod imp {
         pub(super) fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
             match self {
                 Self::Ready { stream, .. } => std::os::fd::AsFd::as_fd(stream),
-                Self::Pending(listener) => std::os::fd::AsFd::as_fd(&listener.sock),
+                Self::Pending { listener, .. } => std::os::fd::AsFd::as_fd(&listener.sock),
             }
         }
     }
 
     #[cfg(test)]
     mod tests {
-        use super::{Listener, ListenerAccess, path_for};
+        use super::{Listener, ListenerAccess, lock, open_lock, path_for, take_lock};
         use std::io;
+        use std::os::unix::fs::MetadataExt;
         use std::os::unix::net::UnixStream;
+
+        /// Prints `--OK-- <test>` when the test reached `pass()`, `--KO-- <test>`
+        /// otherwise (a panic, an early return or a forgotten `pass()`).
+        struct Case {
+            name: String,
+            passed: bool,
+        }
+
+        impl Case {
+            fn start() -> Self {
+                Self { name: std::thread::current().name().unwrap_or("unnamed").to_owned(), passed: false }
+            }
+
+            fn pass(mut self) {
+                self.passed = true;
+            }
+        }
+
+        impl Drop for Case {
+            fn drop(&mut self) {
+                let mark = if self.passed { "--OK--" } else { "--KO--" };
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{mark} {}\n", self.name).as_bytes());
+            }
+        }
+
+        /// F7: a lock taken on a lock file that its listener has unlinked
+        /// (as `Drop for Listener` does) does not own the name; `lock` opens
+        /// the path again and locks the file it names now.
+        #[test]
+        fn a_lock_on_an_unlinked_file_is_not_taken() {
+            let case = Case::start();
+            let p = std::env::temp_dir().join(format!("gkefd-unit-lock-{}.sock.lock", std::process::id()));
+            let _ = std::fs::remove_file(&p);
+            let f1 = open_lock(&p).unwrap();
+            assert!(take_lock(&f1, &p).unwrap());
+            let f2 = open_lock(&p).unwrap();
+            assert_eq!(take_lock(&f2, &p).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+            // What `Drop for Listener` does: unlink, then release. Released
+            // with LOCK_UN, not by closing alone: other tests run in parallel
+            // and fork children, and a child forked while `f1` is open holds
+            // a copy of its open file description, which would keep the lock.
+            std::fs::remove_file(&p).unwrap();
+            // SAFETY: plain flock on our open file.
+            assert_eq!(unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&f1), libc::LOCK_UN) }, 0);
+            drop(f1);
+            assert!(!take_lock(&f2, &p).unwrap(), "a lock on an unlinked file must not count");
+            let f3 = lock(&p).unwrap();
+            let (held, named) = (f3.metadata().unwrap(), std::fs::metadata(&p).unwrap());
+            assert_eq!((held.dev(), held.ino()), (named.dev(), named.ino()));
+            assert_eq!(lock(&p).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+            drop(f2);
+            drop(f3);
+            std::fs::remove_file(&p).unwrap();
+            case.pass();
+        }
+
+        /// F6: a pending connection whose child has exited without
+        /// connecting fails with `BrokenPipe`; one queued before the check
+        /// is still accepted.
+        #[test]
+        fn accept_child_gives_up_when_the_child_has_exited() {
+            let case = Case::start();
+            let name = format!("unit-child-{}", std::process::id());
+            let listener = Listener::bind(&name, ListenerAccess::Default).unwrap();
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let pid = child.id();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while crate::sys::process_alive(pid) {
+                assert!(std::time::Instant::now() < deadline, "`true` did not exit within 10 s");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let start = std::time::Instant::now();
+            let err = listener.accept_child(Some(pid)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
+            assert!(start.elapsed() < std::time::Duration::from_secs(2), "took {:?}", start.elapsed());
+            // A connection queued before the call is served although the
+            // child has exited (the first poll sees it; A3 serves one that
+            // arrives during the last poll, a window no test can hit).
+            let _client = UnixStream::connect(path_for(&name)).unwrap();
+            listener.accept_child(Some(pid)).unwrap();
+            assert!(child.wait().unwrap().success());
+            case.pass();
+        }
 
         /// `CurrentUser`: a connection from another effective user is closed
         /// by `accept`, which goes on waiting. Simulated by expecting another

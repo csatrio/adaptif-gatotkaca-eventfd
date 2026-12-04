@@ -80,8 +80,12 @@ fn kernel_write(fd: RawFd, value: u64, len: usize) -> Outcome {
     let bytes = value.to_ne_bytes();
     let k = len.min(8);
     buf[..k].copy_from_slice(&bytes[..k]);
+    // The crate's contract: a buffer of at least 8 bytes, of which the first 8 are written. Linux
+    // before 6.9 did the same in write(2); 6.9 and later return EINVAL unless the count is exactly 8.
+    // The reference therefore writes 8 bytes of a longer buffer, on every kernel. Shorter buffers are
+    // passed as they are (EINVAL from the kernel, EINVAL from the shim).
     // SAFETY: `buf` is a live buffer of `len` bytes.
-    let n = unsafe { libc::write(fd, buf.as_ptr().cast(), len) };
+    let n = unsafe { libc::write(fd, buf.as_ptr().cast(), len.min(8)) };
     if n < 0 {
         return Err(last_errno());
     }

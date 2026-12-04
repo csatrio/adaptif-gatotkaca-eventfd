@@ -255,6 +255,12 @@ pub(crate) fn current_pid() -> u32 {
     os::current_pid()
 }
 
+/// This process's PID namespace id, or 0 if unknown (see the unix
+/// implementation).
+pub(crate) fn pid_namespace() -> u32 {
+    os::pid_namespace()
+}
+
 /// False if process `pid` has exited (or never existed). An exited process
 /// that has not been reaped yet (a zombie) counts as exited: our own
 /// children everywhere on unix, other processes' on Linux, Android, macOS,
@@ -334,6 +340,18 @@ mod tests {
         unsafe {
             assert_eq!(*r.ptr().as_ptr().add(r.len() - 1), 0);
             *r.ptr().as_ptr().add(r.len() - 1) = 1;
+        }
+    }
+
+    #[test]
+    fn pid_namespace_is_stable() {
+        let ns = pid_namespace();
+        assert_eq!(pid_namespace(), ns);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Ok(meta) = std::fs::metadata("/proc/self/ns/pid") {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(ns, meta.ino() as u32);
+            assert_ne!(ns, 0);
         }
     }
 

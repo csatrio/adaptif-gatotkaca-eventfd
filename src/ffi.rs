@@ -159,7 +159,9 @@ pub unsafe extern "C" fn gk_read(fd: c_int, buf: *mut c_void, count: usize) -> S
 ///
 /// `write(2)` that understands eventfds: eventfds from `gk_eventfd` get
 /// eventfd semantics (see `gk_eventfd_write_buf`); any other descriptor is
-/// forwarded to the real `write` (CRT `_write` on Windows).
+/// forwarded to the real `write` (CRT `_write` on Windows). On native
+/// platforms every descriptor, eventfds included, is forwarded, so the
+/// kernel's rule applies (Linux 6.9 and later: `EINVAL` unless `count` is 8).
 ///
 /// # Safety
 /// As for `write(2)`: `buf` must be valid for reading `count` bytes.
@@ -419,6 +421,10 @@ pub unsafe extern "C" fn gk_process_for_child(env_value: *mut c_char, len: usize
 }
 
 /// `int gk_process_expect_pid(gk_process *process, unsigned long pid);`
+///
+/// Windows: only accept the child with this process id. unix: also lets a
+/// pending connection notice that the child has exited before connecting
+/// (`EPIPE`). Returns 0.
 ///
 /// # Safety
 /// `process` must be a live handle from this API.

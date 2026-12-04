@@ -396,6 +396,83 @@ fn listener_current_user_only() {
     }
 }
 
+/// Prints `--OK-- <test>` when the test reached `pass()`, `--KO-- <test>`
+/// otherwise (a panic, an early return or a forgotten `pass()`). unix only:
+/// the tests that use it are.
+#[cfg(unix)]
+struct Case {
+    name: String,
+    passed: bool,
+}
+
+#[cfg(unix)]
+impl Case {
+    fn start() -> Self {
+        Self { name: thread::current().name().unwrap_or("unnamed").to_owned(), passed: false }
+    }
+
+    fn pass(mut self) {
+        self.passed = true;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Case {
+    fn drop(&mut self) {
+        let mark = if self.passed { "--OK--" } else { "--KO--" };
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{mark} {}\n", self.name).as_bytes());
+    }
+}
+
+/// unix: `bind` removes a stale socket at its path, and nothing else: a
+/// regular file there is left alone and the bind fails with `AlreadyExists`.
+#[cfg(unix)]
+#[test]
+fn bind_refuses_a_path_that_is_not_a_socket() {
+    let case = Case::start();
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("gkefd-test-notsock-{}.sock", std::process::id()));
+    std::fs::write(&path, b"keep me").unwrap();
+    let err = GkListener::bind(path.to_str().unwrap()).unwrap_err();
+    let contents = std::fs::read(&path);
+    let _ = std::fs::remove_file(&path);
+    // A failed bind leaves its (unlocked) lock file, as any failed bind does.
+    let _ = std::fs::remove_file(path.with_extension("sock.lock"));
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
+    assert_eq!(contents.unwrap(), b"keep me", "the file must be left alone");
+
+    // A socket file left by a listener that is gone is stale: replaced.
+    let path2 = dir.join(format!("gkefd-test-stale-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path2);
+    drop(std::os::unix::net::UnixListener::bind(&path2).unwrap());
+    assert!(path2.exists(), "the stale socket file stays after its listener is dropped");
+    let listener = GkListener::bind(path2.to_str().unwrap()).unwrap();
+    drop(listener);
+    assert!(!path2.exists());
+    case.pass();
+}
+
+/// unix: a `spawn`ed child that exits without calling `from_parent` makes
+/// the parent's first call fail with `BrokenPipe` instead of waiting
+/// forever. Bounded: the call runs in a thread, its result is awaited 5 s.
+#[cfg(unix)]
+#[test]
+fn spawn_of_a_child_that_exits_without_connecting_fails() {
+    let case = Case::start();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let (mut child, mut peer) = GkProcess::spawn(&mut Command::new("true")).unwrap();
+        let efd = GkEventFd::new(0, EfdFlags::NONE).unwrap();
+        let result = peer.send(&efd);
+        let status = child.wait();
+        let _ = tx.send((result, status));
+    });
+    let (result, status) = rx.recv_timeout(Duration::from_secs(5)).expect("send to a child that never connects did not return within 5 s");
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::BrokenPipe);
+    assert!(status.unwrap().success());
+    case.pass();
+}
+
 #[test]
 fn from_parent_without_parent_fails() {
     if std::env::var_os(adaptif_gatotkaca_eventfd::process::PARENT_ENV).is_some() {

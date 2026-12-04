@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `eventfd_write_buf` / `gk_eventfd_write_buf` with a buffer longer than 8
+  bytes failed with `EINVAL` on Linux 6.9 and later (the kernel now wants
+  exactly 8 bytes); they write the first 8 bytes again, as documented and as
+  on every other platform.
+- A blocking or non-blocking receive could fail with `BrokenPipe` while the
+  sender's last message (or bulk chunk) was still queued, if the sender sent
+  it and was dropped at the instant the receiver began to wait. The receiver
+  now always drains what was sent before the sender closed.
+- `GkReceiver::recv_bulk_vec` in non-blocking mode discarded a transfer whose
+  remaining chunks were not in the ring yet and returned `WouldBlock`; it now
+  waits for the rest of a transfer that has started (`WouldBlock` only before
+  the first chunk).
+- The sender abandoning a transfer the reader had already dropped was
+  reported as `ConnectionAborted` for the next transfer (`recv_bulk_vec`,
+  `bulk_reader`, C `gk_receiver_bulk_begin`); the next transfer is now
+  received.
+- unix: a `GkProcess::spawn` whose child exited without calling
+  `from_parent` made the parent's first `send`/`recv` wait forever. It now
+  fails with `BrokenPipe` within about 100 ms of the child's exit (C:
+  `EPIPE`, once `gk_process_expect_pid` has been called); a child that
+  connected before it exited is still served.
+- unix: two `GkListener::bind` calls racing with the drop of a listener
+  under the same name could both succeed. A bind now checks that the lock it
+  holds is on the lock file the path names.
+- unix: `GkListener::bind` deleted whatever was at the socket path. It now
+  replaces only a stale socket; any other file (or a symlink) is left alone
+  and the bind fails with `AlreadyExists`.
+- Channels shared between processes in different PID namespaces
+  (containers): a blocking call failed with `BrokenPipe` after about 250 ms
+  although the peer was alive, because the peer's pid was looked up in the
+  wrong namespace. Each end now records its PID namespace; when it differs
+  from the caller's, the peer's death is not inferred from its pid (its
+  closing still is). Compatible with 0.3.3 peers.
+
+### Changed
+
+- A received channel end or pool view is built from the header values that
+  were validated when it was received, instead of reading the shared header a
+  second time (a peer could change the sizes between the check and their
+  use).
+
 ## [0.3.3] - 2026-11-26
 
 ### Added

@@ -325,6 +325,12 @@ pub(crate) fn current_pid() -> u32 {
     unsafe { GetCurrentProcessId() }
 }
 
+/// Windows has no PID namespaces: always 0 ("unknown"), so liveness checks
+/// behave as before.
+pub(crate) fn pid_namespace() -> u32 {
+    0
+}
+
 /// False if process `pid` has exited or does not exist. An exited
 /// process's object stays signalled while handles to it are open, so
 /// this is exact for processes that still have a handle somewhere.

@@ -146,7 +146,8 @@ native platforms**. Don't use them in portable code.
 `eventfd_dup2(old, new)` and (unix) `eventfd_dup3(old, new, flags)`, which
 behave like `dup(2)`/`dup2(2)`/`dup3(2)` (new descriptor, same counter;
 `dup`/`dup2` clear close-on-exec). On native platforms they pass
-straight through to libc. On shims the returned `int` is a crate-managed
+straight through to libc (`eventfd_write_buf` passes 8 bytes of a longer
+buffer). On shims the returned `int` is a crate-managed
 descriptor (on Windows a synthetic number, not a SOCKET). Use them only when
 porting C-shaped code; prefer `GkEventFd` otherwise.
 
@@ -215,6 +216,8 @@ link `target/release/libadaptif_gatotkaca_eventfd.a`
   (`$TMPDIR/gkefd-<name>.sock`); Windows: named pipe `\\.\pipe\gkefd-<name>`
   with the peer's pid recorded. `recv` is safe (no `unsafe import`). On
   Windows keep the sending `GkProcess` alive until the peer has received.
+  unix: a `spawn` whose child exits before connecting fails with
+  `BrokenPipe` (C: `EPIPE`, after `gk_process_expect_pid`).
 - After sharing, both processes use one counter: writes, blocking reads,
   readiness and `set_nonblocking` work across them. Data written before
   `efd.write()` is visible to the process whose `efd.read()` sees that write,
@@ -237,7 +240,9 @@ link `target/release/libadaptif_gatotkaca_eventfd.a`
   `gk_process_recv(p)` -> fd, `gk_process_free`. To spawn:
   `gk_process_for_child(buf, len)` gives the value for the child's
   `GK_EVENTFD_PARENT` (`GK_EVENTFD_PARENT_ENV`); spawn it yourself, then
-  optionally `gk_process_expect_pid(p, pid)` and `gk_process_send`. See
+  optionally `gk_process_expect_pid(p, pid)` (unix: a child that exits
+  before connecting then fails the call with `EPIPE`) and
+  `gk_process_send`. See
   `examples/c/process.c`.
 - **Byte messages (0.3.1):** `peer.send_bytes(&[u8])` /
   `peer.recv_bytes(&mut Vec<u8>) -> len` on the same `GkProcess`, 0 to
@@ -284,6 +289,10 @@ link `target/release/libadaptif_gatotkaca_eventfd.a`
   NetBSD (`kinfo_proc2.p_stat`). OpenBSD, DragonFly, illumos: a zombie
   still counts as alive until reaped, so reap children promptly there.
   Windows: an exited process is dead even while handles keep it.
+  A channel peer in another PID namespace (Linux containers) is not
+  looked up: only its closing is noticed, not its death. While an end is
+  in transit to another process it has no owner, so that process dying
+  before it receives the end is not noticed either.
 - **`process_alive(pid) -> bool` (0.3.3)** is that check, public
   (`adaptif_gatotkaca_eventfd::process_alive`; C `int
   gk_process_alive(uint32_t pid)`, 1/0). `false` only on evidence of exit
@@ -310,7 +319,8 @@ link `target/release/libadaptif_gatotkaca_eventfd.a`
     `rx.next_len()` peeks), `rx.recv_vec`, `rx.recv_with(|msg| ..)`.
   - bulk (any size): `tx.send_bulk(&data)? -> id` (blocks until queued),
     `tx.bulk_writer(Some(len) | None)?` (`io::Write`, `finish()`),
-    `rx.recv_bulk_vec(&mut vec, limit)? -> id`, `rx.bulk_reader()?`
+    `rx.recv_bulk_vec(&mut vec, limit)? -> id` (non-blocking: `WouldBlock` only
+    before a transfer starts, then it waits for the rest), `rx.bulk_reader()?`
     (`io::Read`, `id()`, `len()`, `for_each_chunk`). Link lanes by sending
     the transfer id as a message.
   - kinds: every message and transfer has a `u16` kind chosen by the
@@ -337,7 +347,9 @@ link `target/release/libadaptif_gatotkaca_eventfd.a`
   again. Drain with `rx.recv_batch(max, |kind, msg| ..)`: waits only for the
   first message, frees the batch's space and wakes the sender once (a panic
   in the callback leaves the message it panicked on queued). Non-blocking
-  users notice a dead peer with `peer_gone()` (`peer_pid()` names it).
+  users notice a dead peer with `peer_gone()` (`peer_pid()` names it);
+  not for a peer in another PID namespace (only its closing is seen), and
+  not while the end is in transit (watch the `GkProcess` connection).
   To serve messages mid-transfer, `pause()` the
   `BulkReader` (resume with `rx.bulk_reader()`) or `BulkWriter` (resume with
   `tx.resume_bulk()`); dropping them instead discards / abandons the
@@ -463,6 +475,9 @@ link `target/release/libadaptif_gatotkaca_eventfd.a`
   sharing, and passing the fd to other processes (section 6's calls are thin
   wrappers over fd inheritance and `SCM_RIGHTS`).
 - FreeBSD 12 and NetBSD 9 lack `eventfd`; the crate does not support them.
+- Raw `write(2)` on the descriptor follows the running kernel: Linux 6.9 and
+  later want exactly 8 bytes (`EINVAL` otherwise). The crate's own calls
+  accept 8 or more everywhere.
 
 **macOS / iOS / OpenBSD / DragonFly (pipe shim)**
 - Poll the fd with `kqueue` (`EVFILT_READ`), `poll`, `select` or mio.

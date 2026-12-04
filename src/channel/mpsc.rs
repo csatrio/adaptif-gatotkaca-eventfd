@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use super::lane::{Lane, Layout, record_len};
 use super::{BulkWriter, GkSender, KIND_UNSPECIFIED, MSG, broken};
 use crate::GkEventFd;
-use crate::sys::{current_pid, process_alive};
+use crate::sys::current_pid;
 
 /// The sending end of a multi-producer channel ([`GkChannel::new_mpsc`]):
 /// `Clone`, `Send` and `Sync`, so any number of threads of the owning
@@ -301,14 +301,16 @@ impl GkMpSender {
     }
 
     /// True once the receiver is gone: it was dropped, or the process that
-    /// owns it has exited.
+    /// owns it has exited (not detected for a peer in another PID namespace,
+    /// or while the end is in transit).
     pub fn peer_gone(&self) -> bool {
         let meta = self.shared.layout.meta();
         if meta.receiver_closed.load(Ordering::Acquire) != 0 {
             return true;
         }
-        let pid = meta.receiver_pid.load(Ordering::Relaxed);
-        pid != 0 && !process_alive(pid)
+        let pid = meta.receiver_pid.load(Ordering::Acquire);
+        let ns = meta.receiver_ns.load(Ordering::Relaxed);
+        super::owner_dead(pid, ns)
     }
 
     /// The process that owns the receiver (`None` while it is being handed

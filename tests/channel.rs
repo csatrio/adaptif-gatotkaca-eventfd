@@ -222,6 +222,50 @@ fn stress_two_threads() {
     assert_eq!(kind(rx.recv(&mut buf)), ErrorKind::BrokenPipe);
 }
 
+/// No lost wake-up: ping-pong between blocking ends where, every 16th round,
+/// the initiator pauses before it sends, so the other side has gone to sleep
+/// in `poll`. A lost wake-up is only recovered by the 250 ms liveness timeout,
+/// so every round trip must stay well under that.
+#[test]
+fn sleeping_ends_are_always_woken() {
+    let case = Case::start();
+    const ROUNDS: u64 = 20_000;
+    let opts = || ChannelOptions { capacity: 1 << 16, max_message: 64, ..Default::default() };
+    let (mut to_b, mut from_a) = GkChannel::with_options(opts()).unwrap();
+    let (mut to_a, mut from_b) = GkChannel::with_options(opts()).unwrap();
+    let (done, result) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let b = thread::spawn(move || {
+            let mut buf = [0u8; 8];
+            for _ in 0..ROUNDS {
+                from_a.recv(&mut buf).unwrap();
+                to_a.send(&buf).unwrap();
+            }
+        });
+        let mut buf = [0u8; 8];
+        let mut longest = (Duration::ZERO, 0);
+        for i in 0..ROUNDS {
+            if i % 16 == 0 {
+                thread::sleep(Duration::from_micros(100));
+            }
+            let start = Instant::now();
+            to_b.send(&i.to_le_bytes()).unwrap();
+            assert_eq!(from_b.recv(&mut buf).unwrap(), 8, "round {i}");
+            assert_eq!(u64::from_le_bytes(buf), i, "round {i}");
+            let rtt = start.elapsed();
+            if rtt > longest.0 {
+                longest = (rtt, i);
+            }
+        }
+        b.join().unwrap();
+        let _ = done.send(longest);
+    });
+    let (longest, round) =
+        result.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|e| panic!("{ROUNDS} round trips not done within 60 s ({e})"));
+    assert!(longest < Duration::from_millis(200), "round trip {round} took {longest:?}: a wake-up was lost");
+    case.pass();
+}
+
 #[cfg(feature = "mio")]
 #[test]
 fn mio_receiver_events() {
@@ -600,6 +644,136 @@ fn bulk_sender_gone_mid_transfer() {
     let mut buf = [0u8; 200];
     assert_eq!(r.read(&mut buf).unwrap(), 100);
     assert_eq!(r.read(&mut buf).unwrap_err().kind(), ErrorKind::BrokenPipe);
+}
+
+/// Prints `--OK-- <test>` when the test reached `pass()`, `--KO-- <test>`
+/// otherwise (a panic, an early return or a forgotten `pass()`).
+struct Case {
+    name: String,
+    passed: bool,
+}
+
+impl Case {
+    fn start() -> Self {
+        Self { name: thread::current().name().unwrap_or("unnamed").to_owned(), passed: false }
+    }
+
+    fn pass(mut self) {
+        self.passed = true;
+    }
+}
+
+impl Drop for Case {
+    fn drop(&mut self) {
+        let mark = if self.passed { "--OK--" } else { "--KO--" };
+        let _ = std::io::stderr().write_all(format!("{mark} {}\n", self.name).as_bytes());
+    }
+}
+
+/// Runs `f` on another thread and returns its result, failing the test if
+/// it takes longer than 10 s (a call that blocks for ever fails instead of
+/// hanging the suite).
+fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, result) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(f());
+    });
+    result.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|e| panic!("{what}: no result within 10 s ({e})"))
+}
+
+#[test]
+fn nonblocking_recv_bulk_vec_waits_for_a_started_transfer() {
+    let case = Case::start();
+    let (mut tx, mut rx) = small_bulk();
+    rx.set_nonblocking(true);
+    let mut out = Vec::new();
+    assert_eq!(kind(rx.recv_bulk_vec(&mut out, 1 << 20)), ErrorKind::WouldBlock, "empty bulk lane");
+    let data = pattern(3000, 8);
+    let mut w = tx.bulk_writer(Some(3000)).unwrap();
+    w.write_all(&data[..1000]).unwrap();
+    let id = w.id();
+    w.pause();
+    // The rest of the transfer comes 50 ms later.
+    let rest = data[1000..].to_vec();
+    let sender = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        let mut w = tx.resume_bulk().unwrap();
+        w.write_all(&rest).unwrap();
+        w.finish().unwrap();
+        drop(w);
+        tx
+    });
+    let (mut rx, got, out) = within("recv_bulk_vec of a started transfer", move || {
+        let got = rx.recv_bulk_vec(&mut out, 1 << 20);
+        (rx, got, out)
+    });
+    assert_eq!(got.unwrap(), id, "the transfer whose first chunk was there");
+    assert!(out == data, "received {} of 3000 bytes, or different bytes", out.len());
+    assert!(rx.is_nonblocking(), "recv_bulk_vec left the receiver blocking");
+    let _tx = sender.join().unwrap();
+    let mut out = Vec::new();
+    assert_eq!(kind(rx.recv_bulk_vec(&mut out, 1 << 20)), ErrorKind::WouldBlock, "after the transfer");
+    case.pass();
+}
+
+#[test]
+fn recv_bulk_vec_restores_the_mode_on_errors() {
+    let case = Case::start();
+    let (mut tx, mut rx) = small_bulk();
+    rx.set_nonblocking(true);
+    let mut out = Vec::new();
+    // (a) Declared larger than the limit.
+    tx.send_bulk(&[9; 5000]).unwrap();
+    assert_eq!(kind(rx.recv_bulk_vec(&mut out, 100)), ErrorKind::InvalidInput, "over the limit");
+    assert!(rx.is_nonblocking(), "after InvalidInput");
+    // (b) One chunk, then the writer is dropped (an ABORT record).
+    let mut w = tx.bulk_writer(Some(3000)).unwrap();
+    w.write_all(&[1; 1000]).unwrap();
+    drop(w);
+    let (rx, got, out) = within("recv_bulk_vec of an abandoned transfer", move || {
+        let got = rx.recv_bulk_vec(&mut out, 1 << 20);
+        (rx, got, out)
+    });
+    assert_eq!(kind(got), ErrorKind::ConnectionAborted, "writer dropped");
+    assert!(rx.is_nonblocking(), "after ConnectionAborted");
+    // (c) One chunk of a new transfer, then the whole sender is dropped.
+    let mut w = tx.bulk_writer(Some(3000)).unwrap();
+    w.write_all(&[2; 1000]).unwrap();
+    w.pause(); // no ABORT record
+    drop(tx);
+    let mut rx = rx;
+    let mut out = out;
+    let (rx, got, _) = within("recv_bulk_vec with the sender gone", move || {
+        let got = rx.recv_bulk_vec(&mut out, 1 << 20);
+        (rx, got, out)
+    });
+    assert_eq!(kind(got), ErrorKind::BrokenPipe, "sender dropped");
+    assert!(rx.is_nonblocking(), "after BrokenPipe");
+    case.pass();
+}
+
+#[test]
+fn abort_of_an_abandoned_transfer_is_not_reported_for_the_next() {
+    let case = Case::start();
+    let (mut tx, mut rx) = small_bulk();
+    let mut w = tx.bulk_writer(Some(3000)).unwrap();
+    w.write_all(&pattern(1000, 9)).unwrap();
+    // The receiver reads a little of it and gives it up.
+    let mut r = rx.bulk_reader().unwrap();
+    let mut buf = [0u8; 10];
+    r.read_exact(&mut buf).unwrap();
+    drop(r);
+    // The sender gives it up too (an ABORT record), then sends transfer B.
+    drop(w);
+    let id_b = tx.send_bulk(b"transfer B").unwrap();
+    let (got, out) = within("recv_bulk_vec after an abandoned transfer", move || {
+        let mut out = Vec::new();
+        let got = rx.recv_bulk_vec(&mut out, 1 << 20);
+        (got, out)
+    });
+    assert_eq!(got.unwrap(), id_b, "transfer B");
+    assert_eq!(out, b"transfer B");
+    case.pass();
 }
 
 #[test]

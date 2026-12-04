@@ -472,7 +472,9 @@ fn worker() -> std::io::Result<()> {
   pages, as for [`GkSharedMemory`](#shared-memory-gksharedmemory).
 - **Blocking / non-blocking:** `set_nonblocking(true)` makes calls fail with
   `WouldBlock`; bulk writes may then be partial, like any `io::Write`.
-  `send_bulk` always blocks until the data is in the ring.
+  `send_bulk` always blocks until the data is in the ring; likewise
+  `recv_bulk_vec` fails with `WouldBlock` only before a transfer starts, then
+  it waits for the rest.
 - **Event loops:** a `GkReceiver` is readable (`AsFd`/`AsSocket`, mio,
   tokio's `AsyncFd` on unix) while a lane may hold data it has not seen, and
   only a call that returns `WouldBlock` clears that (see
@@ -492,7 +494,12 @@ fn worker() -> std::io::Result<()> {
   any pid). A process that has exited but not been reaped yet (a
   zombie) counts as dead (since 0.3.2) on Linux, Android, macOS, iOS,
   FreeBSD and NetBSD, and always for your own children; on OpenBSD,
-  DragonFly and illumos only once its parent reaps it.
+  DragonFly and illumos only once its parent reaps it. A peer in another
+  PID namespace (Linux containers) cannot be looked up: only its closing
+  is noticed, not its death. While an end is on its way to another process
+  it has no owner: if that process dies before it receives the end, the
+  other end is not told (watch the `GkProcess` connection, or use a
+  timeout).
 - **Sharing:** `GkProcess::send(&end)` / `recv_as::<GkSender>()` /
   `recv_as::<GkReceiver>()` on every OS, `send_to`/`recv_from` over a
   `UnixStream` on unix, and `fork()` (the process that keeps an end calls
@@ -753,7 +760,8 @@ They follow C conventions: `-1` and `errno` on failure. Flags are
 The header computes `GK_EVENTFD_NATIVE` in one place: 1 on Linux, Android,
 FreeBSD 13+, NetBSD 10+ and illumos, where it includes the system
 `<sys/eventfd.h>` (so `EFD_*` have the OS's own values) and the `gk_`
-functions pass straight through to libc. Elsewhere (macOS, iOS, OpenBSD,
+functions pass straight through to libc (`gk_eventfd_write_buf` writes 8
+bytes of a longer buffer). Elsewhere (macOS, iOS, OpenBSD,
 DragonFly, Windows) it also defines the standard names `eventfd`,
 `eventfd_read`, `eventfd_write` (as `static inline` wrappers), `eventfd_t`
 and `EFD_*`, unless you define `GK_EVENTFD_NO_COMPAT_NAMES`.

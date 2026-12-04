@@ -8,7 +8,8 @@
  *   - Native platforms (GK_EVENTFD_NATIVE == 1: Linux, Android, FreeBSD 13+,
  *     NetBSD 10+, illumos): this header includes <sys/eventfd.h> (so EFD_*
  *     have the OS's own values); the gk_* functions pass straight through
- *     to libc and the descriptor is the kernel eventfd.
+ *     to libc (gk_eventfd_write_buf writes 8 bytes of a longer buffer) and
+ *     the descriptor is the kernel eventfd.
  *   - macOS, iOS, OpenBSD, DragonFly: the descriptor is the read end of an
  *     internal pipe,
  *     pollable with poll/select/kqueue. Raw read/write/close on it do NOT have
@@ -199,7 +200,9 @@ gk_ssize_t gk_read(int fd, void *buf, size_t count);
 /*
  * write(2) for any descriptor: eventfds from gk_eventfd() behave like
  * gk_eventfd_write_buf(); every other descriptor is forwarded to the real
- * write() (CRT _write() on Windows, with count clamped to INT_MAX).
+ * write() (CRT _write() on Windows, with count clamped to INT_MAX). On
+ * native platforms every descriptor, eventfds included, is forwarded, so the
+ * kernel's rule applies (Linux 6.9 and later: EINVAL unless count is 8).
  */
 gk_ssize_t gk_write(int fd, const void *buf, size_t count);
 
@@ -338,6 +341,8 @@ typedef struct gk_listener gk_listener;
  * Listens under `name` (a socket path if it contains '/', else
  * $TMPDIR/gkefd-<name>.sock; on Windows \\.\pipe\gkefd-<name> unless it
  * starts with "\\"). Fails with EADDRINUSE if someone already listens.
+ * Unix: a file at the socket path that is not a socket is left alone and
+ * the call fails.
  */
 gk_listener *gk_listener_bind(const char *name);
 
@@ -381,8 +386,10 @@ gk_process *gk_process_from_parent(void);
 gk_process *gk_process_for_child(char *env_value, size_t len);
 
 /*
- * Windows: only accept the child with this process id (no-op on unix,
- * where the private socket path protects the connection). Returns 0.
+ * Windows: only accept the child with this process id (on unix the
+ * private socket path protects the connection). unix: also lets a pending
+ * connection notice that the child has exited before connecting (EPIPE).
+ * Returns 0.
  */
 int gk_process_expect_pid(gk_process *process, unsigned long pid);
 
@@ -451,6 +458,11 @@ int64_t gk_process_peer_pid(const gk_process *process);
  * on Linux, Android, macOS, iOS, FreeBSD and NetBSD (OpenBSD, DragonFly,
  * illumos: alive until reaped). Windows: 0 once the process has exited,
  * even while handles keep it; access denied is 1.
+ *
+ * A pid is looked up in the caller's PID namespace (Linux): a pid recorded
+ * by a process in another namespace names a different process here, or
+ * none. Channel ends record their namespace next to their pid and skip the
+ * check when it differs.
  */
 int gk_process_alive(uint32_t pid);
 
@@ -632,7 +644,9 @@ gk_receiver *gk_process_recv_receiver(gk_process *process);
  * (e.g. an event loop's budget) leaves it readable.
  *
  * 1 once the other end was closed or its owning process has exited, else 0
- * (for non-blocking users; blocking calls notice it by themselves).
+ * (for non-blocking users; blocking calls notice it by themselves). The
+ * exit is not detected for a peer in another PID namespace (only its
+ * closing is), or while the end is in transit to another process.
  */
 int gk_sender_peer_gone(gk_sender *tx);
 int gk_receiver_peer_gone(gk_receiver *rx);

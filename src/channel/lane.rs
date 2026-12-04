@@ -96,6 +96,12 @@ pub(super) struct Meta {
     pub(super) receiver_pid: AtomicU32,
     pub(super) sender_closed: AtomicU32,
     pub(super) receiver_closed: AtomicU32,
+    /// PID namespace of each end's owner (`sys::pid_namespace`; 0 = unknown: written by 0.3.3 or
+    /// earlier, a system without PID namespaces, or `/proc` not readable). These two words were
+    /// padding, zero in every earlier layout, so the layout version is unchanged.
+    pub(super) sender_ns: AtomicU32,
+    /// See `sender_ns`.
+    pub(super) receiver_ns: AtomicU32,
 }
 
 /// One side's position in a lane and its "I am waiting" flag.
@@ -115,6 +121,9 @@ pub(super) struct Header {
     pub(super) bulk_tail: Line,
     pub(super) bulk_head: Line,
 }
+
+// The rings start at `size_of::<Header>()`: adding a field must not move them (see `Meta::sender_ns`).
+const _: () = assert!(size_of::<Meta>() == 64 && size_of::<Header>() == 320);
 
 /// Offset of the message ring (the header is a multiple of 64 bytes).
 pub(super) const DATA: usize = size_of::<Header>();
@@ -417,7 +426,7 @@ impl Layout {
     ///
     /// # Safety
     /// `base` must be 64-byte aligned, zeroed and `sizes.region_len()` long.
-    pub(super) unsafe fn init(base: NonNull<u8>, sizes: Sizes, pid: u32, mode: u32) {
+    pub(super) unsafe fn init(base: NonNull<u8>, sizes: Sizes, pid: u32, ns: u32, mode: u32) {
         // SAFETY: forwarded.
         let hdr = unsafe { base.cast::<Header>().as_ref() };
         // The receiver starts out waiting: the first record rings its bell.
@@ -431,6 +440,8 @@ impl Layout {
         meta.chunk.store(sizes.chunk, Ordering::Relaxed);
         meta.sender_pid.store(pid, Ordering::Relaxed);
         meta.receiver_pid.store(pid, Ordering::Relaxed);
+        meta.sender_ns.store(ns, Ordering::Relaxed);
+        meta.receiver_ns.store(ns, Ordering::Relaxed);
         meta.magic.store(MAGIC, Ordering::Release);
     }
 
@@ -449,28 +460,30 @@ impl Layout {
         }
     }
 
-    /// Accepts a mapped object (`ptr`, `len`) as a channel layout.
-    pub(super) fn accepts(ptr: NonNull<u8>, len: usize) -> bool {
+    /// Accepts a mapped object (`ptr`, `len`) as a channel layout: the sizes and the mode it was
+    /// accepted with, each loaded once. Build the layout from these, never from the header again
+    /// (a peer can change the header at any time).
+    pub(super) fn accepts(ptr: NonNull<u8>, len: usize) -> Option<(Sizes, u32)> {
         if len < DATA {
-            return false;
+            return None;
         }
         // SAFETY: at least a header's worth of mapped, page-aligned memory.
         let (magic, mode, sizes) = unsafe {
             let meta = &ptr.cast::<Header>().as_ref().meta;
             (meta.magic.load(Ordering::Acquire), meta.mode.load(Ordering::Relaxed), Self::sizes(ptr))
         };
-        magic == MAGIC && mode <= MODE_MPSC && sizes.valid() && sizes.region_len() <= len as u64
+        (magic == MAGIC && mode <= MODE_MPSC && sizes.valid() && sizes.region_len() <= len as u64).then_some((sizes, mode))
     }
 
+    /// Builds the layout from `sizes` and `mode`; loads nothing from the header.
+    ///
     /// # Safety
-    /// `base` must point to an initialised, validated layout that stays
-    /// mapped while the result is used.
-    pub(super) unsafe fn new(base: NonNull<u8>) -> Self {
-        // SAFETY: forwarded.
-        let sizes = unsafe { Self::sizes(base) };
+    /// `base` must point to a mapping at least `sizes.region_len()` bytes long, 64-byte aligned, that
+    /// stays mapped while the result is used; `sizes` must be valid (`Sizes::valid`) and `mode`
+    /// `MODE_SPSC` or `MODE_MPSC`.
+    pub(super) unsafe fn new(base: NonNull<u8>, sizes: Sizes, mode: u32) -> Self {
         let hdr = base.cast::<Header>();
-        // SAFETY: forwarded.
-        let mp = unsafe { hdr.as_ref().meta.mode.load(Ordering::Relaxed) } == MODE_MPSC;
+        let mp = mode == MODE_MPSC;
         // SAFETY: forwarded; the rings follow the header in the mapping.
         unsafe {
             let h = hdr.as_ptr();
@@ -506,6 +519,10 @@ pub(super) mod tests {
     pub(crate) struct HeapLayout {
         _buf: Vec<u64>,
         pub(crate) layout: Layout,
+        /// Start of the layout, 64-byte aligned.
+        pub(crate) ptr: NonNull<u8>,
+        /// Length of the layout (`Sizes::region_len`).
+        pub(crate) len: usize,
     }
 
     pub(crate) fn heap_layout(sizes: Sizes) -> HeapLayout {
@@ -521,10 +538,10 @@ pub(super) mod tests {
         let ptr = NonNull::new(unsafe { base.add(base.align_offset(64)) }).unwrap();
         // SAFETY: zeroed, aligned, large enough; then initialised.
         let layout = unsafe {
-            Layout::init(ptr, sizes, 1, mode);
-            Layout::new(ptr)
+            Layout::init(ptr, sizes, 1, 0, mode);
+            Layout::new(ptr, sizes, mode)
         };
-        HeapLayout { _buf: buf, layout }
+        HeapLayout { _buf: buf, layout, ptr, len: sizes.region_len() as usize }
     }
 
     fn sizes(msg: u64, max: u64) -> Sizes {
@@ -579,6 +596,21 @@ pub(super) mod tests {
         assert!(sizes(256, 64).valid());
         let s = Sizes { bulk_capacity: 128, ..sizes(256, 64) };
         assert!(!s.valid());
+    }
+
+    #[test]
+    fn a_layout_keeps_the_sizes_it_was_accepted_with() {
+        let h = heap_layout(sizes(256, 64));
+        let (s, mode) = Layout::accepts(h.ptr, h.len).unwrap();
+        // A peer changes the header after it was accepted.
+        let meta = h.layout.meta();
+        meta.msg_capacity.store(1 << 30, Ordering::Relaxed);
+        meta.bulk_capacity.store(1 << 30, Ordering::Relaxed);
+        // SAFETY: `s` and `mode` were accepted for this mapping, which `h` keeps alive.
+        let l = unsafe { Layout::new(h.ptr, s, mode) };
+        assert_eq!(l.msg.cap, 256);
+        assert_eq!(l.bulk.cap, 256);
+        assert!(Layout::accepts(h.ptr, h.len).is_none(), "the changed header no longer fits");
     }
 
     #[test]
@@ -698,6 +730,16 @@ pub(super) mod tests {
 
     fn mp_layout(msg: u64, max: u64) -> HeapLayout {
         heap_layout_mode(sizes(msg, max), MODE_MPSC)
+    }
+
+    /// The two namespace words sit in what was the padding of 0.3.3's
+    /// `Meta`: every 0.3.3 offset, and the start of the rings, are unchanged.
+    #[test]
+    fn header_layout_is_the_0_3_3_layout() {
+        assert_eq!(std::mem::offset_of!(Meta, sender_pid), 40);
+        assert_eq!(std::mem::offset_of!(Meta, sender_ns), 56);
+        assert_eq!(std::mem::offset_of!(Meta, receiver_ns), 60);
+        assert_eq!(DATA, 320);
     }
 
     #[test]
