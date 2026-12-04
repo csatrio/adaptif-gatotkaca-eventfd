@@ -33,7 +33,7 @@ mod shm;
 
 /// Shared memory regions (eventfd shims, channels).
 mod region;
-pub(crate) use region::{RegionOptions, SharedRegion, current_pid, process_alive};
+pub(crate) use region::{RegionOptions, SharedRegion, current_pid, pid_namespace, process_alive};
 #[cfg(all(unix, not(gk_native)))]
 mod unix_shim;
 #[cfg(all(unix, not(gk_native)))]

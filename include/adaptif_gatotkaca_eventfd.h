@@ -453,6 +453,11 @@ int64_t gk_process_peer_pid(const gk_process *process);
  * on Linux, Android, macOS, iOS, FreeBSD and NetBSD (OpenBSD, DragonFly,
  * illumos: alive until reaped). Windows: 0 once the process has exited,
  * even while handles keep it; access denied is 1.
+ *
+ * A pid is looked up in the caller's PID namespace (Linux): a pid recorded
+ * by a process in another namespace names a different process here, or
+ * none. Channel ends record their namespace next to their pid and skip the
+ * check when it differs.
  */
 int gk_process_alive(uint32_t pid);
 
@@ -634,7 +639,9 @@ gk_receiver *gk_process_recv_receiver(gk_process *process);
  * (e.g. an event loop's budget) leaves it readable.
  *
  * 1 once the other end was closed or its owning process has exited, else 0
- * (for non-blocking users; blocking calls notice it by themselves).
+ * (for non-blocking users; blocking calls notice it by themselves). The
+ * exit is not detected for a peer in another PID namespace (only its
+ * closing is), or while the end is in transit to another process.
  */
 int gk_sender_peer_gone(gk_sender *tx);
 int gk_receiver_peer_gone(gk_receiver *rx);

@@ -173,6 +173,11 @@ pub enum ListenerAccess {
 /// being reaped (your own child: ask before you `wait` for it) or hold a
 /// handle to it (Windows).
 ///
+/// A pid is looked up in the PID namespace of the calling process (Linux):
+/// a pid recorded by a process in another namespace names a different
+/// process here, or none. Channel ends record their namespace next to their
+/// pid and skip the check when it differs.
+///
 /// ```
 /// use adaptif_gatotkaca_eventfd::process_alive;
 ///

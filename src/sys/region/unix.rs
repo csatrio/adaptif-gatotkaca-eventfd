@@ -360,29 +360,73 @@ pub(super) unsafe fn unmap(ptr: NonNull<u8>, len: usize) {
     unsafe { libc::munmap(ptr.as_ptr().cast(), len) };
 }
 
+/// Cached pid of this process (0: not read yet, or reset in a `fork`ed
+/// child).
+static PID: AtomicU32 = AtomicU32::new(0);
+/// Cached PID namespace id (`NS_UNREAD`: not read yet, or reset in a
+/// `fork`ed child).
+static NS: AtomicU32 = AtomicU32::new(NS_UNREAD);
+const NS_UNREAD: u32 = u32::MAX;
+/// Registers `reset_in_child` once.
+static ATFORK: Once = Once::new();
+
+/// Runs in the child right after `fork`: the cached values are the
+/// parent's (and the child may be in another PID namespace).
+extern "C" fn reset_in_child() {
+    PID.store(0, Ordering::Relaxed);
+    NS.store(NS_UNREAD, Ordering::Relaxed);
+}
+
 /// This process's pid. Cached, and reset in the child after `fork`
 /// (where the cached value would be the parent's).
 pub(crate) fn current_pid() -> u32 {
-    static PID: AtomicU32 = AtomicU32::new(0);
-    static ATFORK: Once = Once::new();
-
-    extern "C" fn reset_in_child() {
-        PID.store(0, Ordering::Relaxed);
-    }
-
     let pid = PID.load(Ordering::Relaxed);
     if pid != 0 {
         return pid;
     }
     ATFORK.call_once(|| {
-        // SAFETY: registers a handler that only does an atomic store,
-        // which is safe to run in the child right after fork.
+        // SAFETY: registers a handler that only does atomic stores, which
+        // is safe to run in the child right after fork.
         unsafe { libc::pthread_atfork(None, None, Some(reset_in_child)) };
     });
     // SAFETY: getpid has no preconditions.
     let pid = unsafe { libc::getpid() } as u32;
     PID.store(pid, Ordering::Relaxed);
     pid
+}
+
+/// The id of this process's PID namespace: the inode of
+/// `/proc/self/ns/pid` on Linux and Android, 0 where it cannot be read (no
+/// `/proc`, a sandbox) and on every other system. Cached; read again in a
+/// `fork`ed child, which may be in another namespace. No allocation, no
+/// lock: it may run in a `fork`ed child.
+pub(crate) fn pid_namespace() -> u32 {
+    // Makes sure the fork handler that resets `NS` is registered.
+    current_pid();
+    let ns = NS.load(Ordering::Relaxed);
+    if ns != NS_UNREAD {
+        return ns;
+    }
+    let value = read_pid_namespace();
+    NS.store(value, Ordering::Relaxed);
+    value
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_pid_namespace() -> u32 {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: a static C string path and a buffer for one `stat`.
+    if unsafe { libc::stat(c"/proc/self/ns/pid".as_ptr(), st.as_mut_ptr()) } != 0 {
+        return 0;
+    }
+    // SAFETY: `stat` succeeded and filled the buffer.
+    let st = unsafe { st.assume_init() };
+    u32::try_from(st.st_ino).ok().filter(|&n| n != 0 && n != NS_UNREAD).unwrap_or(0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn read_pid_namespace() -> u32 {
+    0
 }
 
 /// False if process `pid` no longer exists, or has exited but not been

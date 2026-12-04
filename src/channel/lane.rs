@@ -96,6 +96,12 @@ pub(super) struct Meta {
     pub(super) receiver_pid: AtomicU32,
     pub(super) sender_closed: AtomicU32,
     pub(super) receiver_closed: AtomicU32,
+    /// PID namespace of each end's owner (`sys::pid_namespace`; 0 = unknown: written by 0.3.3 or
+    /// earlier, a system without PID namespaces, or `/proc` not readable). These two words were
+    /// padding, zero in every earlier layout, so the layout version is unchanged.
+    pub(super) sender_ns: AtomicU32,
+    /// See `sender_ns`.
+    pub(super) receiver_ns: AtomicU32,
 }
 
 /// One side's position in a lane and its "I am waiting" flag.
@@ -115,6 +121,9 @@ pub(super) struct Header {
     pub(super) bulk_tail: Line,
     pub(super) bulk_head: Line,
 }
+
+// The rings start at `size_of::<Header>()`: adding a field must not move them (see `Meta::sender_ns`).
+const _: () = assert!(size_of::<Meta>() == 64 && size_of::<Header>() == 320);
 
 /// Offset of the message ring (the header is a multiple of 64 bytes).
 pub(super) const DATA: usize = size_of::<Header>();
@@ -417,7 +426,7 @@ impl Layout {
     ///
     /// # Safety
     /// `base` must be 64-byte aligned, zeroed and `sizes.region_len()` long.
-    pub(super) unsafe fn init(base: NonNull<u8>, sizes: Sizes, pid: u32, mode: u32) {
+    pub(super) unsafe fn init(base: NonNull<u8>, sizes: Sizes, pid: u32, ns: u32, mode: u32) {
         // SAFETY: forwarded.
         let hdr = unsafe { base.cast::<Header>().as_ref() };
         // The receiver starts out waiting: the first record rings its bell.
@@ -431,6 +440,8 @@ impl Layout {
         meta.chunk.store(sizes.chunk, Ordering::Relaxed);
         meta.sender_pid.store(pid, Ordering::Relaxed);
         meta.receiver_pid.store(pid, Ordering::Relaxed);
+        meta.sender_ns.store(ns, Ordering::Relaxed);
+        meta.receiver_ns.store(ns, Ordering::Relaxed);
         meta.magic.store(MAGIC, Ordering::Release);
     }
 
@@ -521,7 +532,7 @@ pub(super) mod tests {
         let ptr = NonNull::new(unsafe { base.add(base.align_offset(64)) }).unwrap();
         // SAFETY: zeroed, aligned, large enough; then initialised.
         let layout = unsafe {
-            Layout::init(ptr, sizes, 1, mode);
+            Layout::init(ptr, sizes, 1, 0, mode);
             Layout::new(ptr)
         };
         HeapLayout { _buf: buf, layout }
@@ -698,6 +709,16 @@ pub(super) mod tests {
 
     fn mp_layout(msg: u64, max: u64) -> HeapLayout {
         heap_layout_mode(sizes(msg, max), MODE_MPSC)
+    }
+
+    /// The two namespace words sit in what was the padding of 0.3.3's
+    /// `Meta`: every 0.3.3 offset, and the start of the rings, are unchanged.
+    #[test]
+    fn header_layout_is_the_0_3_3_layout() {
+        assert_eq!(std::mem::offset_of!(Meta, sender_pid), 40);
+        assert_eq!(std::mem::offset_of!(Meta, sender_ns), 56);
+        assert_eq!(std::mem::offset_of!(Meta, receiver_ns), 60);
+        assert_eq!(DATA, 320);
     }
 
     #[test]

@@ -34,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - unix: `GkListener::bind` deleted whatever was at the socket path. It now
   replaces only a stale socket; any other file (or a symlink) is left alone
   and the bind fails with `AlreadyExists`.
+- Channels shared between processes in different PID namespaces
+  (containers): a blocking call failed with `BrokenPipe` after about 250 ms
+  although the peer was alive, because the peer's pid was looked up in the
+  wrong namespace. Each end now records its PID namespace; when it differs
+  from the caller's, the peer's death is not inferred from its pid (its
+  closing still is). Compatible with 0.3.3 peers.
 
 ## [0.3.3] - 2026-11-26
 

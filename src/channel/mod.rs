@@ -40,10 +40,11 @@
 //!   then calls fail with [`io::ErrorKind::BrokenPipe`]. Dropping the
 //!   receiver makes the sender's calls fail with `BrokenPipe`. A peer
 //!   *process* that dies is detected by blocking calls (within about a
-//!   quarter second) and treated the same way. A bulk transfer abandoned by
-//!   the sender fails on the receiving side with
-//!   [`io::ErrorKind::ConnectionAborted`]; partial data is never mistaken
-//!   for a complete transfer.
+//!   quarter second) and treated the same way. A peer in another PID
+//!   namespace (Linux containers) cannot be looked up: only its closing is
+//!   noticed, not its death. A bulk transfer abandoned by the sender fails
+//!   on the receiving side with [`io::ErrorKind::ConnectionAborted`];
+//!   partial data is never mistaken for a complete transfer.
 //! * **Sharing.** Hand an end to another process with
 //!   [`GkProcess::send`](crate::GkProcess::send) (the other side calls
 //!   `recv_as::<GkReceiver>()` / `recv_as::<GkSender>()`), or on unix with
@@ -51,7 +52,11 @@
 //!   that keeps using an end calls [`claim`](GkReceiver::claim) on it, and the
 //!   other process [`detach`](GkReceiver::detach)es its copy. Each end
 //!   records its owning process; using an end you don't own fails with
-//!   [`io::ErrorKind::PermissionDenied`].
+//!   [`io::ErrorKind::PermissionDenied`]. While an end is on its way to
+//!   another process it has no owner: if that process dies before it
+//!   receives the end, the other end is not told; watch the `GkProcess`
+//!   connection (its descriptor turns readable at EOF) or use a timeout of
+//!   your own.
 //!
 //! Memory: both rings live in one shared memory object. On unix, memory is
 //! only allocated as the rings are first written; on Windows the whole size
@@ -91,7 +96,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::time::Duration;
 
-use crate::sys::{RegionOptions, SharedRegion, current_pid, process_alive};
+use crate::sys::{RegionOptions, SharedRegion, current_pid, pid_namespace, process_alive};
 use crate::{EfdFlags, GkEventFd, HugePages};
 use lane::{Lane, Layout, Line, Sizes};
 
@@ -179,7 +184,7 @@ impl Ring {
         let len = usize::try_from(sizes.region_len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "channel too large"))?;
         let region = SharedRegion::create_with(len, &RegionOptions { huge: opts.huge_pages, ..Default::default() })?;
         // SAFETY: fresh, zeroed, page-aligned and `region_len` long.
-        unsafe { Layout::init(region.ptr(), sizes, current_pid(), mode) };
+        unsafe { Layout::init(region.ptr(), sizes, current_pid(), pid_namespace(), mode) };
         Ok(Self::with_region(region))
     }
 
@@ -194,6 +199,18 @@ impl Ring {
     fn lane(&self, lane: usize) -> &Lane {
         if lane == MSG { &self.layout.msg } else { &self.layout.bulk }
     }
+}
+
+/// Whether a pid recorded in namespace `theirs` can be looked up from namespace `mine` (0 = unknown).
+fn liveness_applies(mine: u32, theirs: u32) -> bool {
+    mine == 0 || theirs == 0 || mine == theirs
+}
+
+/// True if the owner recorded as (`pid`, `ns`) is known to have exited. `pid == 0`: the end is in
+/// transit, nothing is known. A namespace known on both sides and different: the pid names another
+/// process here, nothing is known.
+pub(super) fn owner_dead(pid: u32, ns: u32) -> bool {
+    pid != 0 && liveness_applies(pid_namespace(), ns) && !process_alive(pid)
 }
 
 /// Which end of a channel.
@@ -250,6 +267,31 @@ impl End {
         }
     }
 
+    /// The PID namespace recorded with `owner`.
+    fn owner_ns(&self) -> &AtomicU32 {
+        let meta = self.ring.layout.meta();
+        match self.side {
+            Side::Sender => &meta.sender_ns,
+            Side::Receiver => &meta.receiver_ns,
+        }
+    }
+
+    /// The PID namespace recorded with `peer_owner`.
+    fn peer_owner_ns(&self) -> &AtomicU32 {
+        let meta = self.ring.layout.meta();
+        match self.side {
+            Side::Sender => &meta.receiver_ns,
+            Side::Receiver => &meta.sender_ns,
+        }
+    }
+
+    /// Records this process as the owner: namespace first, then pid (Release), so a reader that
+    /// loads the new pid (Acquire) sees the namespace that goes with it.
+    fn set_owner(&self) {
+        self.owner_ns().store(pid_namespace(), Ordering::Release);
+        self.owner().store(current_pid(), Ordering::Release);
+    }
+
     fn peer_closed(&self) -> bool {
         let meta = self.ring.layout.meta();
         let flag = match self.side {
@@ -264,8 +306,9 @@ impl End {
         if self.peer_closed() {
             return true;
         }
-        let pid = self.peer_owner().load(Ordering::Relaxed);
-        pid != 0 && !process_alive(pid)
+        let pid = self.peer_owner().load(Ordering::Acquire);
+        let ns = self.peer_owner_ns().load(Ordering::Relaxed);
+        owner_dead(pid, ns)
     }
 
     /// The process that owns the other end (`None` while it is in transit).
@@ -605,7 +648,7 @@ impl GkSender {
 
     /// Makes this process the owner of this end (after `fork`).
     pub fn claim(&mut self) {
-        self.end.owner().store(current_pid(), Ordering::Relaxed);
+        self.end.set_owner();
         self.msg_tail = self.end.lane(MSG).tail_line().pos.load(Ordering::Acquire);
         self.bulk_tail = self.end.lane(BULK).tail_line().pos.load(Ordering::Acquire);
     }
@@ -618,8 +661,10 @@ impl GkSender {
     }
 
     /// True once the receiver is gone: it was dropped, or the process that
-    /// owns it has exited. Non-blocking callers (event loops) use this to
-    /// notice a dead peer; blocking calls notice it by themselves.
+    /// owns it has exited (not detected for a peer in another PID namespace,
+    /// or while the end is in transit). Non-blocking callers (event loops)
+    /// use this to notice a dead peer; blocking calls notice it by
+    /// themselves.
     pub fn peer_gone(&self) -> bool {
         self.end.peer_gone()
     }
@@ -849,7 +894,7 @@ impl GkReceiver {
 
     /// Makes this process the owner of this end (after `fork`).
     pub fn claim(&mut self) {
-        self.end.owner().store(current_pid(), Ordering::Relaxed);
+        self.end.set_owner();
         self.msg_head = self.end.lane(MSG).head_line().pos.load(Ordering::Acquire);
         self.bulk_head = self.end.lane(BULK).head_line().pos.load(Ordering::Acquire);
         self.bulk = bulk::RxState::default();
@@ -862,8 +907,10 @@ impl GkReceiver {
     }
 
     /// True once the sender is gone: it was dropped, or the process that
-    /// owns it has exited. Non-blocking callers (event loops) use this to
-    /// notice a dead peer; blocking calls notice it by themselves.
+    /// owns it has exited (not detected for a peer in another PID namespace,
+    /// or while the end is in transit). Non-blocking callers (event loops)
+    /// use this to notice a dead peer; blocking calls notice it by
+    /// themselves.
     pub fn peer_gone(&self) -> bool {
         self.end.peer_gone()
     }
@@ -1081,6 +1128,47 @@ mod tests {
         drop(rx);
         let err = tx.send(&[0; 24]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        case.pass();
+    }
+
+    #[test]
+    fn liveness_applies_only_within_one_namespace() {
+        let case = Case::start();
+        // Unknown on either side: the 0.3.3 behaviour.
+        assert!(liveness_applies(0, 0));
+        assert!(liveness_applies(0, 7));
+        assert!(liveness_applies(7, 0));
+        // The same namespace: the 0.3.3 behaviour.
+        assert!(liveness_applies(7, 7));
+        // Both known and different: never dead by pid.
+        assert!(!liveness_applies(7, 8));
+        assert!(!liveness_applies(8, 7));
+        // In transit (pid 0): never dead, whatever the namespace.
+        assert!(!owner_dead(0, 0));
+        assert!(!owner_dead(0, pid_namespace()));
+        case.pass();
+    }
+
+    /// Guards F5: a pid recorded in another PID namespace names a different
+    /// process here (or none), so it must not make the peer look dead.
+    #[test]
+    fn a_peer_in_another_pid_namespace_is_not_reported_dead() {
+        let case = Case::start();
+        let (tx, rx) = GkChannel::new().unwrap();
+        let meta = rx.end.ring.layout.meta();
+        // Above any `pid_max`: `process_alive` answers false for it.
+        meta.sender_pid.store(0x7fff_fff0, Ordering::Release);
+        meta.sender_ns.store(pid_namespace(), Ordering::Relaxed);
+        assert!(rx.peer_gone(), "a dead pid in our own namespace");
+        if pid_namespace() != 0 {
+            meta.sender_ns.store(pid_namespace() ^ 1, Ordering::Relaxed);
+            assert!(!rx.peer_gone(), "a pid recorded in another namespace was looked up here");
+        }
+        meta.sender_ns.store(0, Ordering::Relaxed);
+        assert!(rx.peer_gone(), "an unknown namespace keeps the 0.3.3 behaviour");
+        meta.sender_pid.store(current_pid(), Ordering::Release);
+        meta.sender_ns.store(pid_namespace(), Ordering::Relaxed);
+        drop((tx, rx));
         case.pass();
     }
 }

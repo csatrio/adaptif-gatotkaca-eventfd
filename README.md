@@ -494,7 +494,12 @@ fn worker() -> std::io::Result<()> {
   any pid). A process that has exited but not been reaped yet (a
   zombie) counts as dead (since 0.3.2) on Linux, Android, macOS, iOS,
   FreeBSD and NetBSD, and always for your own children; on OpenBSD,
-  DragonFly and illumos only once its parent reaps it.
+  DragonFly and illumos only once its parent reaps it. A peer in another
+  PID namespace (Linux containers) cannot be looked up: only its closing
+  is noticed, not its death. While an end is on its way to another process
+  it has no owner: if that process dies before it receives the end, the
+  other end is not told (watch the `GkProcess` connection, or use a
+  timeout).
 - **Sharing:** `GkProcess::send(&end)` / `recv_as::<GkSender>()` /
   `recv_as::<GkReceiver>()` on every OS, `send_to`/`recv_from` over a
   `UnixStream` on unix, and `fork()` (the process that keeps an end calls

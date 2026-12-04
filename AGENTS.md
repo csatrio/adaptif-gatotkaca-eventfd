@@ -289,6 +289,10 @@ link `target/release/libadaptif_gatotkaca_eventfd.a`
   NetBSD (`kinfo_proc2.p_stat`). OpenBSD, DragonFly, illumos: a zombie
   still counts as alive until reaped, so reap children promptly there.
   Windows: an exited process is dead even while handles keep it.
+  A channel peer in another PID namespace (Linux containers) is not
+  looked up: only its closing is noticed, not its death. While an end is
+  in transit to another process it has no owner, so that process dying
+  before it receives the end is not noticed either.
 - **`process_alive(pid) -> bool` (0.3.3)** is that check, public
   (`adaptif_gatotkaca_eventfd::process_alive`; C `int
   gk_process_alive(uint32_t pid)`, 1/0). `false` only on evidence of exit
@@ -343,7 +347,9 @@ link `target/release/libadaptif_gatotkaca_eventfd.a`
   again. Drain with `rx.recv_batch(max, |kind, msg| ..)`: waits only for the
   first message, frees the batch's space and wakes the sender once (a panic
   in the callback leaves the message it panicked on queued). Non-blocking
-  users notice a dead peer with `peer_gone()` (`peer_pid()` names it).
+  users notice a dead peer with `peer_gone()` (`peer_pid()` names it);
+  not for a peer in another PID namespace (only its closing is seen), and
+  not while the end is in transit (watch the `GkProcess` connection).
   To serve messages mid-transfer, `pause()` the
   `BulkReader` (resume with `rx.bulk_reader()`) or `BulkWriter` (resume with
   `tx.resume_bulk()`); dropping them instead discards / abandons the

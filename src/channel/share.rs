@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use super::lane::{DATA, Layout};
 use super::{End, GkReceiver, GkSender, Ring, Side};
 use crate::GkEventFd;
-use crate::sys::{SharedRegion, current_pid};
+use crate::sys::SharedRegion;
 
 impl End {
     /// Marks this end as on its way to another process, so dropping our copy
@@ -29,7 +29,7 @@ impl End {
     /// with `InvalidData`, like any object of the wrong kind.
     fn received(ring: Ring, data_ready: GkEventFd, space_ready: GkEventFd, side: Side, mpsc: Option<bool>) -> io::Result<Self> {
         let end = Self::new(Arc::new(ring), data_ready, space_ready, side);
-        end.owner().store(current_pid(), Ordering::Release);
+        end.set_owner();
         match mpsc {
             Some(m) if m != end.is_mpsc() => {
                 drop(end);
