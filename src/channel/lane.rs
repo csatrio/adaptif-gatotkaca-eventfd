@@ -519,8 +519,9 @@ pub(super) mod tests {
     pub(crate) struct HeapLayout {
         _buf: Vec<u64>,
         pub(crate) layout: Layout,
-        /// Start of the layout (64-byte aligned) and its length.
+        /// Start of the layout, 64-byte aligned.
         pub(crate) ptr: NonNull<u8>,
+        /// Length of the layout (`Sizes::region_len`).
         pub(crate) len: usize,
     }
 
