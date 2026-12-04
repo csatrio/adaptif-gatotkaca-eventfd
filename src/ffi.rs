@@ -159,7 +159,9 @@ pub unsafe extern "C" fn gk_read(fd: c_int, buf: *mut c_void, count: usize) -> S
 ///
 /// `write(2)` that understands eventfds: eventfds from `gk_eventfd` get
 /// eventfd semantics (see `gk_eventfd_write_buf`); any other descriptor is
-/// forwarded to the real `write` (CRT `_write` on Windows).
+/// forwarded to the real `write` (CRT `_write` on Windows). On native
+/// platforms every descriptor, eventfds included, is forwarded, so the
+/// kernel's rule applies (Linux 6.9 and later: `EINVAL` unless `count` is 8).
 ///
 /// # Safety
 /// As for `write(2)`: `buf` must be valid for reading `count` bytes.

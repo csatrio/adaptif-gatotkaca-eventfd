@@ -760,7 +760,8 @@ They follow C conventions: `-1` and `errno` on failure. Flags are
 The header computes `GK_EVENTFD_NATIVE` in one place: 1 on Linux, Android,
 FreeBSD 13+, NetBSD 10+ and illumos, where it includes the system
 `<sys/eventfd.h>` (so `EFD_*` have the OS's own values) and the `gk_`
-functions pass straight through to libc. Elsewhere (macOS, iOS, OpenBSD,
+functions pass straight through to libc (`gk_eventfd_write_buf` writes 8
+bytes of a longer buffer). Elsewhere (macOS, iOS, OpenBSD,
 DragonFly, Windows) it also defines the standard names `eventfd`,
 `eventfd_read`, `eventfd_write` (as `static inline` wrappers), `eventfd_t`
 and `EFD_*`, unless you define `GK_EVENTFD_NO_COMPAT_NAMES`.

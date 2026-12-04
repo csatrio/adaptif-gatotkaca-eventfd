@@ -15,8 +15,10 @@ the code and from probes run in a scratch copy, and the probes were deleted.
 | p3 bulk receive | F3, F4 | bug (data loss) | `src/channel/bulk.rs`, `tests/channel.rs` | p1 |
 | p4 listener and spawn | F6, F7, F8 | bug (hang), reliability | `src/process.rs`, `tests/process_share.rs` | p1 |
 | p5 PID namespaces | F5 | bug (false `BrokenPipe`) | `src/sys/region/*`, `src/sys/mod.rs`, `src/channel/{lane,mod,mpsc,share}.rs`, `tests/pidns.rs` | p1, p4 |
+| ↳ p5 outcome | as specified; its review commit `cd7ae8e` also fixed a flaky p4 unit test in `src/process.rs` (outside p5's files; decided unattended by the p5 judge) | | | |
 | p6 validate once | F9 | hardening | `src/channel/{lane,mod,share}.rs`, `src/pool.rs` | p5 (same files) |
 | p7 wake fast path | F10 | performance | `src/channel/mod.rs`, `tests/channel.rs` | p2, p6 (same file) |
+| ↳ p7 outcome | **measured, not adopted** (spec 5.3): the 64-byte row was 4.5 % lower in two measurements, −1.4 % (noise) in the judge's; `End::wake_peer` keeps its swap, only the test `sleeping_ends_are_always_woken` was added (`55bfe14`); no CHANGELOG entry; F10 stays open | | | |
 | closeout | all | verification, documents, report | `CHANGELOG.md`, `hardening-run/REPORT.md` | all |
 
 Order and why:

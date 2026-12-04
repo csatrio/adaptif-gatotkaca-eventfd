@@ -32,6 +32,9 @@
 //! * **Blocking and non-blocking.** Calls block by default; after
 //!   `set_nonblocking(true)` they fail with [`io::ErrorKind::WouldBlock`]
 //!   instead (bulk writes may then be partial, like any `io::Write`).
+//!   Two calls wait in either mode: [`GkSender::send_bulk`] until its data
+//!   is queued, and [`GkReceiver::recv_bulk_vec`] for the rest of a
+//!   transfer that has started.
 //! * **Polling.** A [`GkReceiver`] is readable (`AsFd`/`AsSocket`, mio) when
 //!   data may be waiting in a lane it drained to `WouldBlock`; a
 //!   [`GkSender`] is readable when space may have been freed in a lane that

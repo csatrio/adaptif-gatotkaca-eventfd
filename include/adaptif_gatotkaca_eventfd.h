@@ -8,7 +8,8 @@
  *   - Native platforms (GK_EVENTFD_NATIVE == 1: Linux, Android, FreeBSD 13+,
  *     NetBSD 10+, illumos): this header includes <sys/eventfd.h> (so EFD_*
  *     have the OS's own values); the gk_* functions pass straight through
- *     to libc and the descriptor is the kernel eventfd.
+ *     to libc (gk_eventfd_write_buf writes 8 bytes of a longer buffer) and
+ *     the descriptor is the kernel eventfd.
  *   - macOS, iOS, OpenBSD, DragonFly: the descriptor is the read end of an
  *     internal pipe,
  *     pollable with poll/select/kqueue. Raw read/write/close on it do NOT have
@@ -199,7 +200,9 @@ gk_ssize_t gk_read(int fd, void *buf, size_t count);
 /*
  * write(2) for any descriptor: eventfds from gk_eventfd() behave like
  * gk_eventfd_write_buf(); every other descriptor is forwarded to the real
- * write() (CRT _write() on Windows, with count clamped to INT_MAX).
+ * write() (CRT _write() on Windows, with count clamped to INT_MAX). On
+ * native platforms every descriptor, eventfds included, is forwarded, so the
+ * kernel's rule applies (Linux 6.9 and later: EINVAL unless count is 8).
  */
 gk_ssize_t gk_write(int fd, const void *buf, size_t count);
 
@@ -338,6 +341,8 @@ typedef struct gk_listener gk_listener;
  * Listens under `name` (a socket path if it contains '/', else
  * $TMPDIR/gkefd-<name>.sock; on Windows \\.\pipe\gkefd-<name> unless it
  * starts with "\\"). Fails with EADDRINUSE if someone already listens.
+ * Unix: a file at the socket path that is not a socket is left alone and
+ * the call fails.
  */
 gk_listener *gk_listener_bind(const char *name);
 

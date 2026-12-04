@@ -22,7 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waits for the rest of a transfer that has started (`WouldBlock` only before
   the first chunk).
 - The sender abandoning a transfer the reader had already dropped was
-  reported as `ConnectionAborted` for the next transfer.
+  reported as `ConnectionAborted` for the next transfer (`recv_bulk_vec`,
+  `bulk_reader`, C `gk_receiver_bulk_begin`); the next transfer is now
+  received.
 - unix: a `GkProcess::spawn` whose child exited without calling
   `from_parent` made the parent's first `send`/`recv` wait forever. It now
   fails with `BrokenPipe` within about 100 ms of the child's exit (C:

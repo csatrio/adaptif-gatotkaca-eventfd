@@ -49,14 +49,15 @@ Status: `[ ]` open, `[~]` in progress, `[x]` done, `[-]` dropped (with the reaso
 - [x] E2. Report to the user.
 
 ## F. The relay's work (for the relay to mark; the closeout node updates this list)
-- [ ] p1 write count (F1)
-- [ ] p2 close race (F2)
-- [ ] p3 bulk receive (F3, F4)
-- [ ] p4 listener and spawn (F6, F7, F8)
-- [ ] p5 PID namespaces (F5)
-- [ ] p6 validate once (F9)
-- [ ] p7 wake fast path (F10)
-- [ ] closeout: gate, miri, C examples, other targets, documents, `REPORT.md`
+- [x] p1 write count (F1): `b36abe2`, review `2e53425`.
+- [x] p2 close race (F2): `1f7467b`.
+- [x] p3 bulk receive (F3, F4): `6577e81`.
+- [x] p4 listener and spawn (F6, F7, F8): `945ad2e`, review `0b57b39`.
+- [x] p5 PID namespaces (F5): `0c7e305`, review `cd7ae8e` (also fixed a flaky p4 unit test).
+- [x] p6 validate once (F9): `f88a992`, review `2c10922`.
+- [-] p7 wake fast path (F10): measured, not adopted (64-byte row 4.5 % lower twice); only the test
+  `sleeping_ends_are_always_woken` was kept (`55bfe14`). F10 stays open.
+- [x] closeout: gate, miri, MSRV, C examples, other targets, documents, `REPORT.md` (see `REPORT.md`).
 
 ## Log
 - 2026-12-04: session started. Tooling present: cargo 1.100 (MSRV toolchain 1.85 and nightly installed), just,
@@ -68,3 +69,5 @@ Status: `[ ]` open, `[~]` in progress, `[x]` done, `[-]` dropped (with the reaso
   broke `recv_batch`.
 - Candidate "record the recipient of an end in transit" not scheduled (N5): it needs a larger channel header, which
   would stop 0.3.3 processes from sharing channels with the result.
+- 2026-12-04, relay: p1 to p7 built and judged (one try each, no work sent back); closeout verified the branch and
+  wrote `REPORT.md`.
