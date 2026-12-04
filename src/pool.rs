@@ -152,6 +152,14 @@ pub struct ShmPoolStats {
 // The mapping, shared by the pool and its views
 // ---------------------------------------------------------------------------
 
+/// What a pool's header says, loaded once and checked against the mapped length.
+#[derive(Clone, Copy)]
+struct Geometry {
+    granule_shift: u32,
+    blocks: u64,
+    data_offset: u64,
+}
+
 struct Mapping {
     region: SharedRegion,
     data: NonNull<u8>,
@@ -182,34 +190,34 @@ impl Mapping {
         unsafe { self.data.as_ptr().add((index as usize) << self.granule_shift) }
     }
 
-    /// Accepts a mapped object as a pool.
-    fn accepts(ptr: NonNull<u8>, len: usize) -> bool {
+    /// Accepts a mapped object as a pool: the geometry it was accepted with, each header word
+    /// loaded once. Build the mapping from it, never from the header again (a peer can change
+    /// the header at any time).
+    fn accepts(ptr: NonNull<u8>, len: usize) -> Option<Geometry> {
         if len < size_of::<Header>() {
-            return false;
+            return None;
         }
         // SAFETY: at least a header's worth of mapped, page-aligned memory.
         let h = unsafe { ptr.cast::<Header>().as_ref() };
+        let magic = h.magic.load(Ordering::Acquire);
         let shift = h.granule_shift.load(Ordering::Relaxed);
         let blocks = h.blocks.load(Ordering::Relaxed);
         let offset = h.data_offset.load(Ordering::Relaxed);
-        h.magic.load(Ordering::Acquire) == MAGIC
+        let ok = magic == MAGIC
             && (MIN_GRANULE.trailing_zeros()..=MAX_GRANULE.trailing_zeros()).contains(&shift)
             && (1..=MAX_BLOCKS).contains(&blocks)
             && offset >= size_of::<Header>() as u64
             && offset % 64 == 0
-            && blocks.checked_mul(1 << shift).and_then(|b| b.checked_add(offset)).is_some_and(|end| end <= len as u64)
+            && blocks.checked_mul(1 << shift).and_then(|b| b.checked_add(offset)).is_some_and(|end| end <= len as u64);
+        ok.then_some(Geometry { granule_shift: shift, blocks, data_offset: offset })
     }
 
-    /// For a region created by `GkShmPool` or validated with `accepts`.
-    fn new(region: SharedRegion) -> Self {
-        // SAFETY: initialised and validated.
-        let h = unsafe { region.ptr().cast::<Header>().as_ref() };
-        let granule_shift = h.granule_shift.load(Ordering::Relaxed);
-        let blocks = h.blocks.load(Ordering::Relaxed);
-        let offset = h.data_offset.load(Ordering::Relaxed) as usize;
-        // SAFETY: `offset` is inside the region (checked by `accepts`).
-        let data = unsafe { region.ptr().add(offset) };
-        Self { region, data, granule_shift, blocks }
+    /// For a region created by `GkShmPool` or accepted by `accepts`, with that geometry.
+    fn new(region: SharedRegion, g: Geometry) -> Self {
+        // SAFETY: `g.data_offset` is inside the region: `GkShmPool` created the region with
+        // room for the data after it, or `accepts` checked it against the mapped length.
+        let data = unsafe { region.ptr().add(g.data_offset as usize) };
+        Self { region, data, granule_shift: g.granule_shift, blocks: g.blocks }
     }
 }
 
@@ -479,7 +487,8 @@ impl GkShmPool {
         h.blocks.store(blocks, Ordering::Relaxed);
         h.data_offset.store(offset as u64, Ordering::Relaxed);
         h.magic.store(MAGIC, Ordering::Release);
-        let map = Arc::new(Mapping::new(region));
+        let geometry = Geometry { granule_shift: opts.granule.trailing_zeros(), blocks, data_offset: offset as u64 };
+        let map = Arc::new(Mapping::new(region, geometry));
         let buddy = Mutex::new(Buddy::new(blocks as u32));
         Ok(Self { inner: Arc::new(PoolInner { map, buddy }) })
     }
@@ -712,8 +721,8 @@ impl fmt::Debug for ShmBuf {
 const TAG: &str = "gkpool:v";
 
 impl GkShmPoolView {
-    fn adopt(region: SharedRegion) -> Self {
-        Self { map: Arc::new(Mapping::new(region)) }
+    fn adopt(region: SharedRegion, g: Geometry) -> Self {
+        Self { map: Arc::new(Mapping::new(region, g)) }
     }
 
     /// Unix: hands a view of the pool to the process at the other end of
@@ -741,7 +750,12 @@ impl crate::process::private::Sealed for GkShmPoolView {
     fn recv_over(sock: std::os::fd::BorrowedFd<'_>) -> io::Result<Self> {
         let mut fds = crate::sys::unix_share::recv(sock, TAG, 1)?;
         let fd = fds.pop().expect("one descriptor");
-        Ok(Self::adopt(SharedRegion::from_owned(fd, size_of::<Header>(), Mapping::accepts)?))
+        let mut accepted = None;
+        let region = SharedRegion::from_owned(fd, size_of::<Header>(), |p, l| {
+            accepted = Mapping::accepts(p, l);
+            accepted.is_some()
+        })?;
+        Ok(Self::adopt(region, accepted.expect("accepted by the check above")))
     }
     /// An offer `gkpool:v|<section>`, duplicated out of this process by
     /// the peer (from the copy kept in `GkProcess`).
@@ -764,7 +778,12 @@ impl crate::process::private::Sealed for GkShmPoolView {
             return Err(bad());
         }
         let section = crate::sys::duplicate_from(pid, section)?;
-        Ok(Self::adopt(SharedRegion::from_owned(section, size_of::<Header>(), Mapping::accepts)?))
+        let mut accepted = None;
+        let region = SharedRegion::from_owned(section, size_of::<Header>(), |p, l| {
+            accepted = Mapping::accepts(p, l);
+            accepted.is_some()
+        })?;
+        Ok(Self::adopt(region, accepted.expect("accepted by the check above")))
     }
 }
 
@@ -841,6 +860,28 @@ mod tests {
     fn lease_bytes_round_trip() {
         let l = ShmLease { index: 0xdead_beef, generation: 7, len: 1 << 40 };
         assert_eq!(ShmLease::from_bytes(&l.to_bytes()), l);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_view_keeps_the_geometry_it_was_accepted_with() {
+        let pool = GkShmPool::new(1 << 20).unwrap();
+        let fd = pool.inner.map.region.fd().try_clone_to_owned().unwrap();
+        let mut accepted = None;
+        let region = SharedRegion::from_owned(fd, size_of::<Header>(), |p, l| {
+            accepted = Mapping::accepts(p, l);
+            accepted.is_some()
+        })
+        .unwrap();
+        // A peer changes the header after it was accepted.
+        let blocks = &pool.inner.map.header().blocks;
+        let honest = blocks.swap(u32::MAX as u64, Ordering::Relaxed);
+        let view = GkShmPoolView::adopt(region, accepted.unwrap());
+        assert_eq!(view.size(), pool.size());
+        // SAFETY: out of bounds for the accepted geometry, so refused before anything is taken.
+        let r = unsafe { view.take(ShmLease { index: 1 << 20, generation: 1, len: 1 }) };
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        blocks.store(honest, Ordering::Relaxed);
     }
 
     #[test]

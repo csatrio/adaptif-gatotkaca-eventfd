@@ -41,6 +41,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from the caller's, the peer's death is not inferred from its pid (its
   closing still is). Compatible with 0.3.3 peers.
 
+### Changed
+
+- A received channel end or pool view is built from the header values that
+  were validated when it was received, instead of reading the shared header a
+  second time (a peer could change the sizes between the check and their
+  use).
+
 ## [0.3.3] - 2026-11-26
 
 ### Added

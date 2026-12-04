@@ -74,10 +74,15 @@ impl End {
         let space = fds.split_off(1 + SHARE_FDS);
         let data = fds.split_off(1);
         let region_fd = fds.pop().expect("one region descriptor");
-        let region = SharedRegion::from_owned(region_fd, DATA, Layout::accepts)?;
+        let mut accepted = None;
+        let region = SharedRegion::from_owned(region_fd, DATA, |p, l| {
+            accepted = Layout::accepts(p, l);
+            accepted.is_some()
+        })?;
+        let (sizes, mode) = accepted.expect("accepted by the check above");
         let data_ready = GkEventFd { inner: Inner::from_share_fds(data)? };
         let space_ready = GkEventFd { inner: Inner::from_share_fds(space)? };
-        Self::received(Ring::with_region(region), data_ready, space_ready, side, mpsc.into())
+        Self::received(Ring::with_region(region, sizes, mode), data_ready, space_ready, side, mpsc.into())
     }
 }
 
@@ -114,10 +119,15 @@ impl End {
             return Err(bad());
         }
         let region = crate::sys::duplicate_from(pid, section)?;
-        let region = SharedRegion::from_owned(region, DATA, Layout::accepts)?;
+        let mut accepted = None;
+        let region = SharedRegion::from_owned(region, DATA, |p, l| {
+            accepted = Layout::accepts(p, l);
+            accepted.is_some()
+        })?;
+        let (sizes, mode) = accepted.expect("accepted by the check above");
         let data_ready = GkEventFd { inner: crate::sys::Inner::take_offer(d, pid)? };
         let space_ready = GkEventFd { inner: crate::sys::Inner::take_offer(s, pid)? };
-        Self::received(Ring::with_region(region), data_ready, space_ready, side, mpsc.into())
+        Self::received(Ring::with_region(region, sizes, mode), data_ready, space_ready, side, mpsc.into())
     }
 }
 

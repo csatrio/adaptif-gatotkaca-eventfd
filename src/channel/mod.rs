@@ -185,14 +185,15 @@ impl Ring {
         let region = SharedRegion::create_with(len, &RegionOptions { huge: opts.huge_pages, ..Default::default() })?;
         // SAFETY: fresh, zeroed, page-aligned and `region_len` long.
         unsafe { Layout::init(region.ptr(), sizes, current_pid(), pid_namespace(), mode) };
-        Ok(Self::with_region(region))
+        Ok(Self::with_region(region, sizes, mode))
     }
 
-    /// For a region created by `create` or validated with
-    /// `Layout::accepts`.
-    fn with_region(region: SharedRegion) -> Self {
-        // SAFETY: initialised and validated; mapped as long as `region`.
-        let layout = unsafe { Layout::new(region.ptr()) };
+    /// For a region created by `create` or accepted by `Layout::accepts`, with the sizes and mode
+    /// it was created or accepted with.
+    fn with_region(region: SharedRegion, sizes: Sizes, mode: u32) -> Self {
+        // SAFETY: the caller passes the sizes and mode this region was created or accepted with,
+        // so the layout lies inside the mapping, which lives as long as `region`.
+        let layout = unsafe { Layout::new(region.ptr(), sizes, mode) };
         Self { region, layout }
     }
 

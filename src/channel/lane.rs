@@ -460,28 +460,30 @@ impl Layout {
         }
     }
 
-    /// Accepts a mapped object (`ptr`, `len`) as a channel layout.
-    pub(super) fn accepts(ptr: NonNull<u8>, len: usize) -> bool {
+    /// Accepts a mapped object (`ptr`, `len`) as a channel layout: the sizes and the mode it was
+    /// accepted with, each loaded once. Build the layout from these, never from the header again
+    /// (a peer can change the header at any time).
+    pub(super) fn accepts(ptr: NonNull<u8>, len: usize) -> Option<(Sizes, u32)> {
         if len < DATA {
-            return false;
+            return None;
         }
         // SAFETY: at least a header's worth of mapped, page-aligned memory.
         let (magic, mode, sizes) = unsafe {
             let meta = &ptr.cast::<Header>().as_ref().meta;
             (meta.magic.load(Ordering::Acquire), meta.mode.load(Ordering::Relaxed), Self::sizes(ptr))
         };
-        magic == MAGIC && mode <= MODE_MPSC && sizes.valid() && sizes.region_len() <= len as u64
+        (magic == MAGIC && mode <= MODE_MPSC && sizes.valid() && sizes.region_len() <= len as u64).then_some((sizes, mode))
     }
 
+    /// Builds the layout from `sizes` and `mode`; loads nothing from the header.
+    ///
     /// # Safety
-    /// `base` must point to an initialised, validated layout that stays
-    /// mapped while the result is used.
-    pub(super) unsafe fn new(base: NonNull<u8>) -> Self {
-        // SAFETY: forwarded.
-        let sizes = unsafe { Self::sizes(base) };
+    /// `base` must point to a mapping at least `sizes.region_len()` bytes long, 64-byte aligned, that
+    /// stays mapped while the result is used; `sizes` must be valid (`Sizes::valid`) and `mode`
+    /// `MODE_SPSC` or `MODE_MPSC`.
+    pub(super) unsafe fn new(base: NonNull<u8>, sizes: Sizes, mode: u32) -> Self {
         let hdr = base.cast::<Header>();
-        // SAFETY: forwarded.
-        let mp = unsafe { hdr.as_ref().meta.mode.load(Ordering::Relaxed) } == MODE_MPSC;
+        let mp = mode == MODE_MPSC;
         // SAFETY: forwarded; the rings follow the header in the mapping.
         unsafe {
             let h = hdr.as_ptr();
@@ -517,6 +519,9 @@ pub(super) mod tests {
     pub(crate) struct HeapLayout {
         _buf: Vec<u64>,
         pub(crate) layout: Layout,
+        /// Start of the layout (64-byte aligned) and its length.
+        pub(crate) ptr: NonNull<u8>,
+        pub(crate) len: usize,
     }
 
     pub(crate) fn heap_layout(sizes: Sizes) -> HeapLayout {
@@ -533,9 +538,9 @@ pub(super) mod tests {
         // SAFETY: zeroed, aligned, large enough; then initialised.
         let layout = unsafe {
             Layout::init(ptr, sizes, 1, 0, mode);
-            Layout::new(ptr)
+            Layout::new(ptr, sizes, mode)
         };
-        HeapLayout { _buf: buf, layout }
+        HeapLayout { _buf: buf, layout, ptr, len: sizes.region_len() as usize }
     }
 
     fn sizes(msg: u64, max: u64) -> Sizes {
@@ -590,6 +595,21 @@ pub(super) mod tests {
         assert!(sizes(256, 64).valid());
         let s = Sizes { bulk_capacity: 128, ..sizes(256, 64) };
         assert!(!s.valid());
+    }
+
+    #[test]
+    fn a_layout_keeps_the_sizes_it_was_accepted_with() {
+        let h = heap_layout(sizes(256, 64));
+        let (s, mode) = Layout::accepts(h.ptr, h.len).unwrap();
+        // A peer changes the header after it was accepted.
+        let meta = h.layout.meta();
+        meta.msg_capacity.store(1 << 30, Ordering::Relaxed);
+        meta.bulk_capacity.store(1 << 30, Ordering::Relaxed);
+        // SAFETY: `s` and `mode` were accepted for this mapping, which `h` keeps alive.
+        let l = unsafe { Layout::new(h.ptr, s, mode) };
+        assert_eq!(l.msg.cap, 256);
+        assert_eq!(l.bulk.cap, 256);
+        assert!(Layout::accepts(h.ptr, h.len).is_none(), "the changed header no longer fits");
     }
 
     #[test]
