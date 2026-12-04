@@ -805,8 +805,13 @@ mod imp {
             assert!(take_lock(&f1, &p).unwrap());
             let f2 = open_lock(&p).unwrap();
             assert_eq!(take_lock(&f2, &p).unwrap_err().kind(), io::ErrorKind::AddrInUse);
-            // What `Drop for Listener` does: unlink, then release.
+            // What `Drop for Listener` does: unlink, then release. Released
+            // with LOCK_UN, not by closing alone: other tests run in parallel
+            // and fork children, and a child forked while `f1` is open holds
+            // a copy of its open file description, which would keep the lock.
             std::fs::remove_file(&p).unwrap();
+            // SAFETY: plain flock on our open file.
+            assert_eq!(unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&f1), libc::LOCK_UN) }, 0);
             drop(f1);
             assert!(!take_lock(&f2, &p).unwrap(), "a lock on an unlinked file must not count");
             let f3 = lock(&p).unwrap();
